@@ -336,3 +336,184 @@ static void drawIcon(sf::RenderTarget& t, const sf::Transform& tr, const Weapon&
         default: R(-3, -0.5f, 12, 1.5f, wood); R(9, -1.5f, 3, 3, c); break;
     }
 }
+// =============================================================================
+//                                   ИГРА
+// =============================================================================
+class Game {
+public:
+    Game();
+    void run();
+
+private:
+    // --- окно/ресурсы
+    sf::RenderWindow win;
+    sf::Font font;
+    sf::Text txt;
+    sf::Sprite sp;
+    Assets* A = nullptr;
+    Save save;
+    sf::View worldView;
+
+    // --- меню/состояние
+    Scene scene = Scene::Menu;
+    int selCls = 0;
+    bool useSkin = false;
+
+    // --- забег
+    Player pl;
+    std::vector<Room> rooms;
+    int cur = 0, stage = 1, nextId = 1;
+    std::vector<Enemy> en, spawnQ;
+    std::vector<Proj> pr;
+    std::vector<Slash> sl;
+    std::vector<Boom> bo;
+    std::vector<Tele> te;
+    std::vector<FText> ft;
+    BossId bossId = BossId::Brute;
+    float victoryT = -1, shake = 0, bannerT = 0, timeAcc = 0;
+    Vec camC{192, 112}, camSnap{192, 112}, lastKill{192, 112};
+    std::string banner;
+
+    // --- структура
+    struct Btn { float x, y, w, h; std::string label; };
+
+    // --- главные методы
+    void events();
+    void update(float dt);
+    void render();
+
+    // --- генерация
+    void startRun();
+    void genStage();
+    void buildRoom(Room& r);
+    void enterRoom(int idx, int fromDir);
+    Enemy makeEnemy(EType t, Vec p);
+    void spawnWave(int n);
+    void spawnBoss();
+    Vec randFloorPos(float minDist);
+
+    // --- коллизии
+    bool solidAt(float x, float y) const;
+    bool boxBlocked(float x, float y, float hr) const;
+    void moveCol(Vec& p, Vec d, float hr);
+
+    // --- логика
+    void updatePlayer(float dt);
+    void playerAttack();
+    void useSkill();
+    void hurtPlayer(float dmg);
+    bool hitEnemy(Enemy& e, float dmg, Vec src, Fx fx, float knock, bool crit = false);
+    void dot(Enemy& e, float dmg);
+    void killEnemy(Enemy& e);
+    void updateEnemy(Enemy& e, float dt);
+    void updateBoss(Enemy& e, float dt);
+    void updateProjs(float dt);
+    void explode(const Proj& p);
+    void shoot(Vec pos, float ang, float spd, float dmg, Col c, float r = 3, float life = 3);
+    void checkRoom();
+    void interact();
+    void updateCamera(float dt);
+    int minions() const;
+    void addText(Vec p, const std::string& s, Col c, unsigned size = 18) { ft.push_back({p, s, 0.9f, c, size}); }
+    void addBoom(Vec p, float r, float t, Col c) { bo.push_back({p, r, t, t, c}); }
+    void addTele(Vec p, float r, float t) { te.push_back({p, r, 0, 0, t, t, false}); }
+    void addLine(Vec p, float ang, float l, float t) { te.push_back({p, 0, ang, l, t, t, true}); }
+    void setBanner(const std::string& s) { banner = s; bannerT = 2.2f; }
+
+    // --- отрисовка
+    void renderWorld();
+    void renderHUD();
+    void renderMenu();
+    void renderOverlay();
+    void drawEnemy(const Enemy& e);
+    void drawPlayer();
+    void spr(const sf::Texture& t, Vec p, float scale = 1, bool flip = false, Col c = Col::White);
+    void tileSpr(const sf::Texture& t, int x, int y);
+    void text(const std::string& s, float x, float y, unsigned size, Col c, int align = 0);
+    void rect(float x, float y, float w, float h, Col fill, Col outline = Col::Transparent, float th = 0);
+    void bar(float x, float y, float w, float h, float frac, Col fill);
+    void button(const Btn& b);
+    bool hit(const Btn& b, sf::Vector2i m) const { return sf::FloatRect(b.x, b.y, b.w, b.h).contains(Vec((float)m.x, (float)m.y)); }
+    Vec toScreen(Vec w) const { return (w - (camSnap - Vec(VW / 2, VH / 2))) * (float)SCALE; }
+    bool skinFor(int i) const { return i == selCls && useSkin && save.skin[i]; }
+
+    Btn btnStart{660, 590, 300, 56, "Начать забег"}, btnSkin{320, 590, 300, 56, ""};
+    Btn btnMenu{540, 520, 200, 56, "В главное меню"}, btnResume{540, 330, 200, 56, "Продолжить"}, btnQuit{540, 400, 200, 56, "В меню"};
+};
+
+// ----------------------------------------------------------------------------
+Game::Game() {
+    win.create(sf::VideoMode(1280, 720), "Pixel Rogue", sf::Style::Titlebar | sf::Style::Close);
+    win.setFramerateLimit(60);
+    const char* fonts[] = {"assets/font.ttf", "font.ttf", "C:/Windows/Fonts/arial.ttf", "C:/Windows/Fonts/segoeui.ttf",
+                           "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                           "/usr/share/fonts/TTF/DejaVuSans.ttf", "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+                           "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+                           "/System/Library/Fonts/Supplemental/Arial.ttf"};
+    bool ok = false;
+    for (auto f : fonts) if (font.loadFromFile(f)) { ok = true; break; }
+    if (!ok) { std::fprintf(stderr, "Не найден шрифт с кириллицей. Положите TTF в assets/font.ttf\n"); std::exit(1); }
+    font.setSmooth(false);
+    txt.setFont(font);
+    A = new Assets();
+    worldView = sf::View(Vec(VW / 2, VH / 2), Vec(VW, VH));
+    save.load();
+}
+
+void Game::run() {
+    sf::Clock clk;
+    while (win.isOpen()) {
+        float dt = std::min(clk.restart().asSeconds(), 1.f / 30.f);
+        events();
+        if (scene == Scene::Game) update(dt);
+        timeAcc += dt;
+        render();
+    }
+    delete A;
+}
+
+// ------------------------------- события -----------------------------------
+void Game::events() {
+    sf::Event ev;
+    while (win.pollEvent(ev)) {
+        if (ev.type == sf::Event::Closed) win.close();
+        if (ev.type == sf::Event::KeyPressed) {
+            auto k = ev.key.code;
+            if (scene == Scene::Menu) {
+                if (k == sf::Keyboard::Left || k == sf::Keyboard::A) selCls = (selCls + 2) % 3;
+                if (k == sf::Keyboard::Right || k == sf::Keyboard::D) selCls = (selCls + 1) % 3;
+                if (k == sf::Keyboard::S && save.skin[selCls]) useSkin = !useSkin;
+                if (k == sf::Keyboard::Return || k == sf::Keyboard::Space) startRun();
+                if (k == sf::Keyboard::Escape) win.close();
+            } else if (scene == Scene::Game) {
+                if (k == sf::Keyboard::Escape) scene = Scene::Paused;
+                if (k == sf::Keyboard::E) interact();
+                if (k == sf::Keyboard::Space) useSkill();
+            } else if (scene == Scene::Paused) {
+                if (k == sf::Keyboard::Escape) scene = Scene::Game;
+            } else if (k == sf::Keyboard::Return || k == sf::Keyboard::Escape) {
+                scene = Scene::Menu;  // Victory / Defeat
+            }
+        }
+        if (ev.type == sf::Event::MouseButtonPressed) {
+            sf::Vector2i m(ev.mouseButton.x, ev.mouseButton.y);
+            if (ev.mouseButton.button == sf::Mouse::Left) {
+                if (scene == Scene::Menu) {
+                    for (int i = 0; i < 3; ++i)
+                        if (sf::FloatRect(70.f + i * 390, 140, 360, 420).contains(Vec((float)m.x, (float)m.y))) {
+                            if (selCls != i) useSkin = false;
+                            selCls = i;
+                        }
+                    if (hit(btnSkin, m) && save.skin[selCls]) useSkin = !useSkin;
+                    if (hit(btnStart, m)) startRun();
+                } else if (scene == Scene::Paused) {
+                    if (hit(btnResume, m)) scene = Scene::Game;
+                    if (hit(btnQuit, m)) scene = Scene::Menu;
+                } else if (scene == Scene::Victory || scene == Scene::Defeat) {
+                    if (hit(btnMenu, m)) scene = Scene::Menu;
+                }
+            }
+            if (ev.mouseButton.button == sf::Mouse::Right && scene == Scene::Game) useSkill();
+        }
+    }
+}
