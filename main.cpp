@@ -206,3 +206,133 @@ struct Save {
           << "},\"sig\":\"" << sec::hmacHex(sec::embeddedKey(), payload(skin)) << "\"}\n";
     }
 };
+
+// Дописываем генерацию пиксельных спрайтов (halfTex, tileTex, Assets) и отрисовку иконок оружия (drawIcon)
+
+// ------------------------------- процедурные спрайты -----------------------
+using Pal = std::map<char, Col>;
+// Спрайт задаётся ЛЕВОЙ половиной (8 колонок) и зеркалится до 16x16.
+static const std::vector<std::string> P_KNIGHT = {
+    "........", "...ooooo", "..ogggww", "..oggggg", "..oooeee", "..osssss", "...ossss", ".oooaaaa",
+    "ooaoaaaa", "ogoabbbb", "osoabbbb", ".ooaaaaa", "...aaaaa", "...aaa..", "..oooo..", "........"};
+static const std::vector<std::string> P_MAGE = {
+    ".......o", "......ob", ".....obb", "....obbb", "..ooobbb", "..oooooo", "....osss", "....oses",
+    "...oaaaa", "..oaaaaa", ".osaaaay", ".osaaaaa", "..oaaaaa", "..oaaaaa", "...ooooo", "........"};
+static const std::vector<std::string> P_ROGUE = {
+    "........", "....oooo", "...oaaaa", "..oaaaaa", "..oaasss", "..oaaess", "..oabbbb", "...oaaaa",
+    "..oaaaaa", ".ogoaaaa", ".osoabbb", "..ooaaaa", "...aaaaa", "...aaa..", "..oooo..", "........"};
+static const std::vector<std::string> P_ORC = {
+    "........", "..o.....", "..oo....", "..ooaaaa", "..oaaaaa", "..oaeaaa", "..oaaaww", "..oaaaaa",
+    ".ooobbbb", "oabbbbbb", "oabbbbbb", ".oobbbbb", "..obbbbb", "..obb...", "..ooo...", "........"};
+static const std::vector<std::string> P_CASTER = {
+    "........", "....oooo", "...obbbb", "..obbbbb", "..obbbee", "..obbbbb", "..oobbbb", "...oaaaa",
+    "..oaaaaa", ".ooaaaaa", ".oaaaaay", ".ooaaaaa", "..oaaaaa", "..oaaaaa", "...ooooo", "........"};
+static const std::vector<std::string> P_HEART = {
+    "........", "........", "..oooo..", ".orrwro.", ".orrrrro", ".orrrrrr", "..orrrrr", "...orrrr",
+    "....orrr", ".....orr", "......or", ".......o", "........", "........", "........", "........"};
+static const std::vector<std::string> P_CHEST = {
+    "........", "........", "........", "........", ".ooooooo", ".obbbbbb", ".obbbbbb", ".ooooooy",
+    ".obbbbby", ".obbbbbb", ".obbbbbb", ".ooooooo", "........", "........", "........", "........"};
+static const std::vector<std::string> P_CHEST_OPEN = {
+    "........", "........", "........", ".ooooooo", ".obbbbbb", ".ooooooo", ".odddddd", ".odddyyy",
+    ".obbbbbb", ".obbbbbb", ".ooooooo", "........", "........", "........", "........", "........"};
+
+static sf::Texture halfTex(const std::vector<std::string>& half, const Pal& pal) {
+    sf::Image img; img.create(16, 16, Col::Transparent);
+    for (int y = 0; y < 16 && y < (int)half.size(); ++y)
+        for (int x = 0; x < 8; ++x) {
+            char c = x < (int)half[y].size() ? half[y][x] : '.';
+            auto it = pal.find(c);
+            if (it == pal.end()) continue;
+            img.setPixel(x, y, it->second);
+            img.setPixel(15 - x, y, it->second);
+        }
+    sf::Texture t; t.loadFromImage(img); t.setSmooth(false); return t;
+}
+static sf::Texture tileTex(int kind, int variant) {
+    sf::Image im; im.create(16, 16, Col::Black);
+    std::mt19937 r(variant * 977 + kind * 131 + 7);
+    for (int y = 0; y < 16; ++y)
+        for (int x = 0; x < 16; ++x) {
+            int n = r() % 100;
+            Col c;
+            if (kind == 0) {  // пол
+                c = variant ? Col(50, 44, 62) : Col(46, 40, 58);
+                if (n < 7) c = Col(38, 33, 49); else if (n > 95) c = Col(66, 60, 80);
+                if (x == 15 || y == 15) c = Col(36, 31, 46);
+            } else if (kind == 1) {  // стена (кирпич)
+                int row = y / 4, off = (row % 2) * 4;
+                if (y % 4 == 0 || (x + off) % 8 == 0) c = Col(58, 52, 74);
+                else c = Col(92 + n % 12, 84 + n % 10, 112 + n % 14);
+                if (y < 2) c = Col(120, 112, 142);
+            } else if (kind == 2) {  // препятствие-колонна
+[29.11.2026 13:31] Maxim: c = Col(116 + n % 10, 108 + n % 10, 136 + n % 10);
+                if (x < 2 || y < 2) c = Col(150, 142, 170);
+                if (x > 13 || y > 13) c = Col(66, 60, 84);
+            } else if (kind == 3) {  // открытая дверь
+                c = Col(24, 20, 32);
+                if (x < 2  x > 13  y < 2) c = Col(90, 80, 60);
+            } else {  // закрытая дверь (решётка)
+                c = Col(60, 60, 72);
+                if (x % 4 == 1 || x % 4 == 2) c = Col(150, 150, 165);
+                if (y % 8 == 3) c = Col(110, 100, 90);
+                if (x < 1 || x > 14) c = Col(120, 60, 60);
+            }
+            im.setPixel(x, y, c);
+        }
+    sf::Texture t; t.loadFromImage(im); t.setSmooth(false); return t;
+}
+
+struct Assets {
+    sf::Texture cls[3][2], melee, ranged, shield, boss[5], floor[2], wall, obst, doorO, doorC, chestC, chestO, heart;
+    Assets() {
+        auto C = [](int r, int g, int b) { return Col(r, g, b); };
+        const Col O = C(20, 16, 28), W = C(235, 238, 248), E = C(25, 25, 35), SK = C(240, 192, 152);
+        auto H = [&](const std::vector<std::string>& p, const Pal& pal) { return halfTex(p, pal); };
+        // Рыцарь / Маг / Разбойник: [0] обычный, [1] эксклюзивный скин
+        cls[0][0] = H(P_KNIGHT, {{'o', O}, {'g', C(170, 175, 190)}, {'w', W}, {'e', E}, {'s', SK}, {'a', C(70, 110, 205)}, {'b', C(240, 210, 90)}});
+        cls[0][1] = H(P_KNIGHT, {{'o', O}, {'g', C(245, 245, 255)}, {'w', W}, {'e', E}, {'s', SK}, {'a', C(225, 185, 55)}, {'b', C(190, 45, 45)}});
+        cls[1][0] = H(P_MAGE, {{'o', O}, {'b', C(120, 60, 200)}, {'s', SK}, {'e', E}, {'a', C(60, 80, 190)}, {'y', C(240, 200, 70)}});
+        cls[1][1] = H(P_MAGE, {{'o', O}, {'b', C(30, 25, 50)}, {'s', SK}, {'e', E}, {'a', C(205, 45, 90)}, {'y', C(90, 240, 255)}});
+        cls[2][0] = H(P_ROGUE, {{'o', O}, {'a', C(50, 120, 70)}, {'b', C(30, 30, 38)}, {'s', SK}, {'e', E}, {'g', C(170, 175, 190)}});
+        cls[2][1] = H(P_ROGUE, {{'o', O}, {'a', C(60, 55, 85)}, {'b', C(210, 40, 50)}, {'s', SK}, {'e', E}, {'g', C(170, 175, 190)}});
+        // Враги
+        melee = H(P_ORC, {{'o', O}, {'a', C(190, 70, 60)}, {'b', C(120, 40, 45)}, {'e', C(255, 230, 60)}, {'w', W}});
+        ranged = H(P_CASTER, {{'o', O}, {'b', C(110, 70, 160)}, {'a', C(70, 50, 110)}, {'e', C(120, 255, 160)}, {'y', C(255, 200, 60)}});
+        shield = H(P_KNIGHT, {{'o', O}, {'g', C(150, 160, 175)}, {'w', W}, {'e', C(255, 80, 80)}, {'s', C(120, 120, 130)}, {'a', C(110, 115, 130)}, {'b', C(180, 60, 60)}});
+        // Боссы
+        boss[0] = H(P_ORC, {{'o', O}, {'a', C(210, 130, 60)}, {'b', C(110, 70, 40)}, {'e', C(255, 60, 40)}, {'w', W}});
+        boss[1] = H(P_MAGE, {{'o', C(40, 60, 90)}, {'b', C(170, 210, 255)}, {'s', C(220, 240, 255)}, {'e', C(30, 60, 160)}, {'a', C(120, 170, 230)}, {'y', W}});
+        boss[2] = H(P_CASTER, {{'o', O}, {'b', C(40, 90, 60)}, {'a', C(30, 50, 40)}, {'e', C(150, 255, 90)}, {'y', C(210, 255, 200)}});
+        boss[3] = H(P_KNIGHT, {{'o', C(10, 5, 20)}, {'g', C(70, 40, 110)}, {'w', C(160, 100, 220)}, {'e', C(255, 40, 80)}, {'s', C(40, 30, 60)}, {'a', C(45, 25, 80)}, {'b', C(200, 40, 120)}});
+        boss[4] = H(P_KNIGHT, {{'o', O}, {'g', C(220, 235, 245)}, {'w', W}, {'e', C(80, 240, 255)}, {'s', C(60, 90, 120)}, {'a', C(40, 150, 200)}, {'b', C(255, 215, 80)}});
+        floor[0] = tileTex(0, 0); floor[1] = tileTex(0, 1);
+        wall = tileTex(1, 0); obst = tileTex(2, 0); doorO = tileTex(3, 0); doorC = tileTex(4, 0);
+        Pal chestP = {{'o', O}, {'b', C(150, 95, 45)}, {'y', C(240, 200, 70)}, {'d', C(40, 25, 20)}};
+        chestC = H(P_CHEST, chestP); chestO = H(P_CHEST_OPEN, chestP);
+        heart = H(P_HEART, {{'o', O}, {'r', C(225, 50, 70)}, {'w', C(255, 190, 200)}});
+    }
+};
+
+// ------------------------------- иконки оружия -----------------------------
+[29.11.2026 13:31] Maxim: // Иконка рисуется в локальных координатах: ось +X — «вперёд» оружия.
+static void drawIcon(sf::RenderTarget& t, const sf::Transform& tr, const Weapon& w) {
+    sf::RenderStates rs(tr);
+    auto R = [&](float x, float y, float ww, float hh, Col c) {
+        sf::RectangleShape r(Vec(ww, hh)); r.setPosition(x, y); r.setFillColor(c); t.draw(r, rs);
+    };
+    const Col metal(205, 210, 222), wood(130, 90, 50), gold(235, 195, 75), c = w.col;
+    switch (w.icon) {
+        case 0: { float L = std::max(8.f, w.reach * 0.45f);
+            R(-3, -1, 5, 2, wood); R(2, -3, 1.5f, 6, gold); R(3.5f, -1.5f, L, 3, c); R(3.5f + L, -0.5f, 2, 1, c); break; }
+        case 1: R(-3, -1, 14, 2, wood); R(8, -6, 4, 12, c); R(12, -4, 1.5f, 8, metal); break;
+        case 2: R(-3, -1, 12, 2, wood); R(8, -4, 6, 8, c); R(9, -5, 4, 1, metal); break;
+        case 3: R(-1, -6, 2, 12, c); R(-6, -1, 12, 2, c); R(-2, -2, 4, 4, metal); break;
+        case 4: R(-3, -1, 14, 2, wood); R(7, -6, 2, 12, metal); R(-2, -0.5f, 12, 1, c); break;
+        case 5: R(-2, -2, 9, 3, metal); R(-2, 1, 3, 4, wood); R(7, -1.5f, 3, 2, c); break;
+        case 6: { R(-4, -1, 16, 2, wood);
+            sf::CircleShape o(3.f, 8); o.setPosition(10, -3); o.setFillColor(c); t.draw(o, rs); break; }
+        case 7: R(-2, -4, 8, 8, c); R(-2, -4, 1.5f, 8, gold); R(1, -2, 3, 1, Col::White); break;
+        default: R(-3, -0.5f, 12, 1.5f, wood); R(9, -1.5f, 3, 3, c); break;
+    }
+}
