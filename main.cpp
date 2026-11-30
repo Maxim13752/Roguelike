@@ -351,7 +351,10 @@ private:
     sf::Sprite sp;
     Assets* A = nullptr;
     Save save;
-    sf::View worldView;
+    sf::View worldView, uiView;
+    bool fullscreen = false;
+    sf::Vector2i lastMouse{0, 0};
+    float mouseT = 0;
 
     // --- меню/состояние
     Scene scene = Scene::Menu;
@@ -378,6 +381,8 @@ private:
 
     // --- главные методы
     void events();
+    void toggleFullscreen();
+    void applyViewport();
     void update(float dt);
     void render();
 
@@ -432,7 +437,7 @@ private:
     void rect(float x, float y, float w, float h, Col fill, Col outline = Col::Transparent, float th = 0);
     void bar(float x, float y, float w, float h, float frac, Col fill);
     void button(const Btn& b);
-    bool hit(const Btn& b, sf::Vector2i m) const { return sf::FloatRect(b.x, b.y, b.w, b.h).contains(Vec((float)m.x, (float)m.y)); }
+    bool hit(const Btn& b, Vec m) const { return sf::FloatRect(b.x, b.y, b.w, b.h).contains(m); }
     Vec toScreen(Vec w) const { return (w - (camSnap - Vec(VW / 2, VH / 2))) * (float)SCALE; }
     bool skinFor(int i) const { return i == selCls && useSkin && save.skin[i]; }
 
@@ -456,6 +461,8 @@ Game::Game() {
     txt.setFont(font);
     A = new Assets();
     worldView = sf::View(Vec(VW / 2, VH / 2), Vec(VW, VH));
+    uiView.reset(sf::FloatRect(0, 0, 1280, 720));
+    applyViewport();
     save.load();
 }
 
@@ -471,6 +478,24 @@ void Game::run() {
     delete A;
 }
 
+// ------------------------------- окно / полный экран ------------------------
+void Game::applyViewport() {
+    // один letterbox-вьюпорт для мира и интерфейса (логические 1280x720)
+    sf::Vector2u ws = win.getSize();
+    float scale = std::min(ws.x / 1280.f, ws.y / 720.f);
+    float vw = 1280.f * scale / ws.x, vh = 720.f * scale / ws.y;
+    sf::FloatRect vp((1.f - vw) / 2.f, (1.f - vh) / 2.f, vw, vh);
+    worldView.setViewport(vp);
+    uiView.setViewport(vp);
+}
+void Game::toggleFullscreen() {
+    fullscreen = !fullscreen;
+    if (fullscreen) win.create(sf::VideoMode::getDesktopMode(), "Pixel Rogue", sf::Style::Fullscreen);
+    else win.create(sf::VideoMode(1280, 720), "Pixel Rogue", sf::Style::Titlebar | sf::Style::Close);
+    win.setFramerateLimit(60);
+    applyViewport();
+}
+
 // ------------------------------- события -----------------------------------
 void Game::events() {
     sf::Event ev;
@@ -478,6 +503,7 @@ void Game::events() {
         if (ev.type == sf::Event::Closed) win.close();
         if (ev.type == sf::Event::KeyPressed) {
             auto k = ev.key.code;
+            if (k == sf::Keyboard::F11 || (k == sf::Keyboard::Return && ev.key.alt)) { toggleFullscreen(); continue; }
             if (scene == Scene::Menu) {
                 if (k == sf::Keyboard::Left || k == sf::Keyboard::A) selCls = (selCls + 2) % 3;
                 if (k == sf::Keyboard::Right || k == sf::Keyboard::D) selCls = (selCls + 1) % 3;
@@ -487,7 +513,7 @@ void Game::events() {
             } else if (scene == Scene::Game) {
                 if (k == sf::Keyboard::Escape) scene = Scene::Paused;
                 if (k == sf::Keyboard::E) interact();
-                if (k == sf::Keyboard::Space) useSkill();
+                if (k == sf::Keyboard::Space || k == sf::Keyboard::K) useSkill();
             } else if (scene == Scene::Paused) {
                 if (k == sf::Keyboard::Escape) scene = Scene::Game;
             } else if (k == sf::Keyboard::Return || k == sf::Keyboard::Escape) {
@@ -495,11 +521,11 @@ void Game::events() {
             }
         }
         if (ev.type == sf::Event::MouseButtonPressed) {
-            sf::Vector2i m(ev.mouseButton.x, ev.mouseButton.y);
+            Vec m = win.mapPixelToCoords(sf::Vector2i(ev.mouseButton.x, ev.mouseButton.y), uiView);
             if (ev.mouseButton.button == sf::Mouse::Left) {
                 if (scene == Scene::Menu) {
                     for (int i = 0; i < 3; ++i)
-                        if (sf::FloatRect(70.f + i * 390, 140, 360, 420).contains(Vec((float)m.x, (float)m.y))) {
+                        if (sf::FloatRect(70.f + i * 390, 140, 360, 420).contains(m)) {
                             if (selCls != i) useSkin = false;
                             selCls = i;
                         }
@@ -721,8 +747,26 @@ void Game::updatePlayer(float dt) {
     if (pl.skillT > 0) pl.skillT -= dt;
     if (pl.cls == Cls::Mage) pl.mana = std::min(pl.maxMana, pl.mana + 10.f * dt);
 
-    Vec mw = win.mapPixelToCoords(sf::Mouse::getPosition(win), worldView);
-    pl.aimAng = angOf(mw - pl.pos);
+    // --- ввод движения
+    Vec in(0, 0);
+    if (sf::Keyboard::isKeyPressed(sf::Keyboard::W) || sf::Keyboard::isKeyPressed(sf::Keyboard::Up)) in.y -= 1;
+    if (sf::Keyboard::isKeyPressed(sf::Keyboard::S) || sf::Keyboard::isKeyPressed(sf::Keyboard::Down)) in.y += 1;
+    if (sf::Keyboard::isKeyPressed(sf::Keyboard::A) || sf::Keyboard::isKeyPressed(sf::Keyboard::Left)) in.x -= 1;
+    if (sf::Keyboard::isKeyPressed(sf::Keyboard::D) || sf::Keyboard::isKeyPressed(sf::Keyboard::Right)) in.x += 1;
+
+    // --- прицел: мышь, а если мышь «молчит» (тачпад блокируется при печати) — автоприцел
+    sf::Vector2i mp = sf::Mouse::getPosition(win);
+    if (mp != lastMouse) { lastMouse = mp; mouseT = 2.5f; }
+    mouseT -= dt;
+    if (mouseT > 0) {
+        pl.aimAng = angOf(win.mapPixelToCoords(mp, worldView) - pl.pos);
+    } else {
+        const Enemy* best = nullptr; float bd = 240.f;
+        for (auto& e : en)
+            if (e.alive && e.spawnT <= 0) { float d = len(e.pos - pl.pos); if (d < bd) { bd = d; best = &e; } }
+        if (best) pl.aimAng = angOf(best->pos - pl.pos);
+        else if (len(in) > 0) pl.aimAng = angOf(in);
+    }
 
     if (pl.dashing) {
         Vec before = pl.pos;
@@ -738,13 +782,9 @@ void Game::updatePlayer(float dt) {
         if (pl.dashLeft <= 0 || len(pl.pos - before) < 0.1f) { pl.dashing = false; pl.hitInv = std::max(pl.hitInv, 0.15f); }
         return;
     }
-    Vec in(0, 0);
-    if (sf::Keyboard::isKeyPressed(sf::Keyboard::W) || sf::Keyboard::isKeyPressed(sf::Keyboard::Up)) in.y -= 1;
-    if (sf::Keyboard::isKeyPressed(sf::Keyboard::S) || sf::Keyboard::isKeyPressed(sf::Keyboard::Down)) in.y += 1;
-    if (sf::Keyboard::isKeyPressed(sf::Keyboard::A) || sf::Keyboard::isKeyPressed(sf::Keyboard::Left)) in.x -= 1;
-    if (sf::Keyboard::isKeyPressed(sf::Keyboard::D) || sf::Keyboard::isKeyPressed(sf::Keyboard::Right)) in.x += 1;
     moveCol(pl.pos, norm(in) * pl.speed * dt, 5);
-    if (sf::Mouse::isButtonPressed(sf::Mouse::Left)) playerAttack();
+    if (sf::Mouse::isButtonPressed(sf::Mouse::Left) || sf::Keyboard::isKeyPressed(sf::Keyboard::J) ||
+        sf::Keyboard::isKeyPressed(sf::Keyboard::F)) playerAttack();
 }
 
 void Game::playerAttack() {
@@ -1185,7 +1225,7 @@ void Game::bar(float x, float y, float w, float h, float frac, Col fill) {
     rect(x, y, w * std::max(0.f, std::min(1.f, frac)), h, fill);
 }
 void Game::button(const Btn& b) {
-    sf::Vector2i m = sf::Mouse::getPosition(win);
+    Vec m = win.mapPixelToCoords(sf::Mouse::getPosition(win), uiView);
     bool h = hit(b, m);
     rect(b.x, b.y, b.w, b.h, h ? Col(90, 70, 140) : Col(55, 45, 90), Col(220, 200, 255), 3);
     text(b.label, b.x + b.w / 2, b.y + b.h / 2 - 13, 22, Col::White, 1);
@@ -1288,6 +1328,10 @@ void Game::renderWorld() {
         sf::CircleShape c(p.r, 8); c.setOrigin(p.r, p.r); c.setPosition(rnd(p.pos)); c.setFillColor(p.col);
         c.setOutlineColor(Col(255, 255, 255, 160)); c.setOutlineThickness(1); win.draw(c);
     }
+    {  // прицел
+        sf::CircleShape rc(2.5f, 8); rc.setOrigin(2.5f, 2.5f); rc.setPosition(rnd(pl.pos + dirA(pl.aimAng) * 34.f));
+        rc.setFillColor(Col(0, 0, 0, 0)); rc.setOutlineColor(Col(255, 255, 255, 170)); rc.setOutlineThickness(1); win.draw(rc);
+    }
     for (auto& s : sl) {  // дуги ударов
         float k = s.t / s.maxT;
         sf::VertexArray va(sf::TriangleStrip);
@@ -1309,7 +1353,7 @@ void Game::renderWorld() {
 }
 
 void Game::renderHUD() {
-    win.setView(win.getDefaultView());
+    win.setView(uiView);
     // всплывающие тексты
     for (auto& f : ft) { Vec s = toScreen(f.pos); text(f.s, s.x, s.y, f.size, alpha(f.c, (int)(255 * std::min(1.f, f.t * 2))), 1); }
     // HP / броня / мана
@@ -1357,7 +1401,7 @@ void Game::renderHUD() {
     }
     if (pl.cls == Cls::Knight && pl.skillT > 0) text(std::to_string((int)std::ceil(pl.skillT)) + "с", 58, 622, 16, Col(150, 230, 255), 1);
     text(CLASSES[(int)pl.cls].skill, 106, 640, 18, Col::White);
-    text("[ПРОБЕЛ / ПКМ]", 106, 664, 14, Col(180, 180, 200));
+    text("[ПРОБЕЛ / ПКМ / K]   атака: ЛКМ / J / F", 106, 664, 14, Col(180, 180, 200));
     // оружие
     rect(1184, 616, 76, 76, Col(30, 25, 45), Col(200, 195, 215), 3);
     sf::Transform tr; tr.translate(1222, 654); tr.rotate(-45); tr.scale(3.f, 3.f); tr.translate(-5, 0);
@@ -1379,7 +1423,7 @@ void Game::renderHUD() {
 }
 
 void Game::renderMenu() {
-    win.setView(win.getDefaultView());
+    win.setView(uiView);
     win.clear(Col(18, 14, 28));
     text("ПОДЗЕМЕЛЬЕ ПИКСЕЛЕЙ", 640, 28, 46, Col(245, 215, 120), 1);
     text("Выберите персонажа  (← → / клик)", 640, 92, 20, Col(190, 190, 215), 1);
@@ -1405,11 +1449,11 @@ void Game::renderMenu() {
     button(btnSkin);
     button(btnStart);
     if (!save.skin[selCls]) text("Победите босса за этого героя, чтобы открыть скин", 640, 656, 16, Col(160, 160, 190), 1);
-    else text("S — сменить скин      Enter — начать      Esc — выход", 640, 656, 16, Col(160, 160, 190), 1);
+    else text("S — скин   Enter — начать   F11 — полный экран   Esc — выход", 640, 656, 16, Col(160, 160, 190), 1);
 }
 
 void Game::renderOverlay() {
-    win.setView(win.getDefaultView());
+    win.setView(uiView);
     if (scene == Scene::Paused) {
         rect(0, 0, 1280, 720, Col(0, 0, 0, 150));
         text("ПАУЗА", 640, 240, 52, Col::White, 1);
