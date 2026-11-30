@@ -336,3 +336,713 @@ static void drawIcon(sf::RenderTarget& t, const sf::Transform& tr, const Weapon&
         default: R(-3, -0.5f, 12, 1.5f, wood); R(9, -1.5f, 3, 3, c); break;
     }
 }
+// =============================================================================
+//                                   ИГРА
+// =============================================================================
+class Game {
+public:
+    Game();
+    void run();
+
+private:
+    // --- окно/ресурсы
+    sf::RenderWindow win;
+    sf::Font font;
+    sf::Text txt;
+    sf::Sprite sp;
+    Assets* A = nullptr;
+    Save save;
+    sf::View worldView;
+
+    // --- меню/состояние
+    Scene scene = Scene::Menu;
+    int selCls = 0;
+    bool useSkin = false;
+
+    // --- забег
+    Player pl;
+    std::vector<Room> rooms;
+    int cur = 0, stage = 1, nextId = 1;
+    std::vector<Enemy> en, spawnQ;
+    std::vector<Proj> pr;
+    std::vector<Slash> sl;
+    std::vector<Boom> bo;
+    std::vector<Tele> te;
+    std::vector<FText> ft;
+    BossId bossId = BossId::Brute;
+    float victoryT = -1, shake = 0, bannerT = 0, timeAcc = 0;
+    Vec camC{192, 112}, camSnap{192, 112}, lastKill{192, 112};
+    std::string banner;
+
+    // --- структура
+    struct Btn { float x, y, w, h; std::string label; };
+
+    // --- главные методы
+    void events();
+    void update(float dt);
+    void render();
+
+    // --- генерация
+    void startRun();
+    void genStage();
+    void buildRoom(Room& r);
+    void enterRoom(int idx, int fromDir);
+    Enemy makeEnemy(EType t, Vec p);
+    void spawnWave(int n);
+    void spawnBoss();
+    Vec randFloorPos(float minDist);
+
+    // --- коллизии
+    bool solidAt(float x, float y) const;
+    bool boxBlocked(float x, float y, float hr) const;
+    void moveCol(Vec& p, Vec d, float hr);
+
+    // --- логика
+    void updatePlayer(float dt);
+    void playerAttack();
+    void useSkill();
+    void hurtPlayer(float dmg);
+    bool hitEnemy(Enemy& e, float dmg, Vec src, Fx fx, float knock, bool crit = false);
+    void dot(Enemy& e, float dmg);
+    void killEnemy(Enemy& e);
+    void updateEnemy(Enemy& e, float dt);
+    void updateBoss(Enemy& e, float dt);
+    void updateProjs(float dt);
+    void explode(const Proj& p);
+    void shoot(Vec pos, float ang, float spd, float dmg, Col c, float r = 3, float life = 3);
+    void checkRoom();
+    void interact();
+    void updateCamera(float dt);
+    int minions() const;
+    void addText(Vec p, const std::string& s, Col c, unsigned size = 18) { ft.push_back({p, s, 0.9f, c, size}); }
+    void addBoom(Vec p, float r, float t, Col c) { bo.push_back({p, r, t, t, c}); }
+    void addTele(Vec p, float r, float t) { te.push_back({p, r, 0, 0, t, t, false}); }
+    void addLine(Vec p, float ang, float l, float t) { te.push_back({p, 0, ang, l, t, t, true}); }
+    void setBanner(const std::string& s) { banner = s; bannerT = 2.2f; }
+
+    // --- отрисовка
+    void renderWorld();
+    void renderHUD();
+    void renderMenu();
+    void renderOverlay();
+    void drawEnemy(const Enemy& e);
+    void drawPlayer();
+    void spr(const sf::Texture& t, Vec p, float scale = 1, bool flip = false, Col c = Col::White);
+    void tileSpr(const sf::Texture& t, int x, int y);
+    void text(const std::string& s, float x, float y, unsigned size, Col c, int align = 0);
+    void rect(float x, float y, float w, float h, Col fill, Col outline = Col::Transparent, float th = 0);
+    void bar(float x, float y, float w, float h, float frac, Col fill);
+    void button(const Btn& b);
+    bool hit(const Btn& b, sf::Vector2i m) const { return sf::FloatRect(b.x, b.y, b.w, b.h).contains(Vec((float)m.x, (float)m.y)); }
+    Vec toScreen(Vec w) const { return (w - (camSnap - Vec(VW / 2, VH / 2))) * (float)SCALE; }
+    bool skinFor(int i) const { return i == selCls && useSkin && save.skin[i]; }
+
+    Btn btnStart{660, 590, 300, 56, "Начать забег"}, btnSkin{320, 590, 300, 56, ""};
+    Btn btnMenu{540, 520, 200, 56, "В главное меню"}, btnResume{540, 330, 200, 56, "Продолжить"}, btnQuit{540, 400, 200, 56, "В меню"};
+};
+
+// ----------------------------------------------------------------------------
+Game::Game() {
+    win.create(sf::VideoMode(1280, 720), "Pixel Rogue", sf::Style::Titlebar | sf::Style::Close);
+    win.setFramerateLimit(60);
+    const char* fonts[] = {"assets/font.ttf", "font.ttf", "C:/Windows/Fonts/arial.ttf", "C:/Windows/Fonts/segoeui.ttf",
+                           "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                           "/usr/share/fonts/TTF/DejaVuSans.ttf", "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+                           "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+                           "/System/Library/Fonts/Supplemental/Arial.ttf"};
+    bool ok = false;
+    for (auto f : fonts) if (font.loadFromFile(f)) { ok = true; break; }
+    if (!ok) { std::fprintf(stderr, "Не найден шрифт с кириллицей. Положите TTF в assets/font.ttf\n"); std::exit(1); }
+    font.setSmooth(false);
+    txt.setFont(font);
+    A = new Assets();
+    worldView = sf::View(Vec(VW / 2, VH / 2), Vec(VW, VH));
+    save.load();
+}
+
+void Game::run() {
+    sf::Clock clk;
+    while (win.isOpen()) {
+        float dt = std::min(clk.restart().asSeconds(), 1.f / 30.f);
+        events();
+        if (scene == Scene::Game) update(dt);
+        timeAcc += dt;
+        render();
+    }
+    delete A;
+}
+
+// ------------------------------- события -----------------------------------
+void Game::events() {
+    sf::Event ev;
+    while (win.pollEvent(ev)) {
+        if (ev.type == sf::Event::Closed) win.close();
+        if (ev.type == sf::Event::KeyPressed) {
+            auto k = ev.key.code;
+            if (scene == Scene::Menu) {
+                if (k == sf::Keyboard::Left || k == sf::Keyboard::A) selCls = (selCls + 2) % 3;
+                if (k == sf::Keyboard::Right || k == sf::Keyboard::D) selCls = (selCls + 1) % 3;
+                if (k == sf::Keyboard::S && save.skin[selCls]) useSkin = !useSkin;
+                if (k == sf::Keyboard::Return || k == sf::Keyboard::Space) startRun();
+                if (k == sf::Keyboard::Escape) win.close();
+            } else if (scene == Scene::Game) {
+                if (k == sf::Keyboard::Escape) scene = Scene::Paused;
+                if (k == sf::Keyboard::E) interact();
+                if (k == sf::Keyboard::Space) useSkill();
+            } else if (scene == Scene::Paused) {
+                if (k == sf::Keyboard::Escape) scene = Scene::Game;
+            } else if (k == sf::Keyboard::Return || k == sf::Keyboard::Escape) {
+                scene = Scene::Menu;  // Victory / Defeat
+            }
+        }
+        if (ev.type == sf::Event::MouseButtonPressed) {
+            sf::Vector2i m(ev.mouseButton.x, ev.mouseButton.y);
+            if (ev.mouseButton.button == sf::Mouse::Left) {
+                if (scene == Scene::Menu) {
+                    for (int i = 0; i < 3; ++i)
+                        if (sf::FloatRect(70.f + i * 390, 140, 360, 420).contains(Vec((float)m.x, (float)m.y))) {
+                            if (selCls != i) useSkin = false;
+                            selCls = i;
+                        }
+                    if (hit(btnSkin, m) && save.skin[selCls]) useSkin = !useSkin;
+                    if (hit(btnStart, m)) startRun();
+                } else if (scene == Scene::Paused) {
+                    if (hit(btnResume, m)) scene = Scene::Game;
+                    if (hit(btnQuit, m)) scene = Scene::Menu;
+                } else if (scene == Scene::Victory || scene == Scene::Defeat) {
+                    if (hit(btnMenu, m)) scene = Scene::Menu;
+                }
+            }
+            if (ev.mouseButton.button == sf::Mouse::Right && scene == Scene::Game) useSkill();
+        }
+    }
+}
+// ------------------------------- генерация ---------------------------------
+void Game::startRun() {
+    const ClassDef& cd = CLASSES[selCls];
+    pl = Player();
+    pl.cls = static_cast<Cls>(selCls);
+    pl.maxHp = pl.hp = cd.hp;
+    pl.armor = cd.armor;
+    pl.speed = cd.speed;
+    pl.w = startWeapon(pl.cls);
+    pl.skinned = useSkin && save.skin[selCls];
+    stage = 1;
+    victoryT = -1;
+    genStage();
+    enterRoom(0, -1);
+    setBanner("Этап 1/5");
+    scene = Scene::Game;
+}
+
+void Game::genStage() {
+    static const int counts[STAGES] = {4, 6, 8, 9, 11};
+    int n = counts[stage - 1];
+    rooms.clear();
+    std::map<std::pair<int, int>, int> at;
+    Room first; first.type = 1;
+    rooms.push_back(first);
+    at[{0, 0}] = 0;
+    while ((int)rooms.size() < n) {
+        int pi = ri(0, (int)rooms.size() - 1), d = ri(0, 3);
+        int nx = rooms[pi].gx + DX[d], ny = rooms[pi].gy + DY[d];
+        if (at.count({nx, ny})) continue;
+        rooms[pi].door[d] = true;
+        Room r; r.gx = nx; r.gy = ny; r.door[(d + 2) % 4] = true;
+        at[{nx, ny}] = (int)rooms.size();
+        rooms.push_back(r);
+    }
+    // выход/босс-арена = самая далёкая комната (BFS по дверям)
+    std::vector<int> dist(rooms.size(), -1);
+    std::vector<int> q{0}; dist[0] = 0;
+    for (size_t h = 0; h < q.size(); ++h) {
+        const Room& r = rooms[q[h]];
+        for (int d = 0; d < 4; ++d)
+            if (r.door[d]) {
+                int j = at[{r.gx + DX[d], r.gy + DY[d]}];
+                if (dist[j] < 0) { dist[j] = dist[q[h]] + 1; q.push_back(j); }
+            }
+    }
+    int best = 1;
+    for (size_t i = 1; i < rooms.size(); ++i) if (dist[i] > dist[best]) best = (int)i;
+    rooms[best].type = 2;
+    for (auto& r : rooms) buildRoom(r);
+    // хотя бы один сундук на этапе
+    bool anyChest = false;
+    std::vector<int> normal;
+    for (size_t i = 0; i < rooms.size(); ++i) {
+        if (!rooms[i].chests.empty()) anyChest = true;
+        if (rooms[i].type == 0) normal.push_back((int)i);
+    }
+    if (!anyChest && !normal.empty()) {
+        Room& r = rooms[normal[ri(0, (int)normal.size() - 1)]];
+        for (int tries = 0; tries < 50; ++tries) {
+            int x = ri(3, RW - 4), y = ri(3, RH - 4);
+            if (r.tiles[y][x] == 0) { Chest c; c.pos = Vec(x * TS + 8.f, y * TS + 8.f); r.chests.push_back(c); break; }
+        }
+    }
+}
+
+void Game::buildRoom(Room& r) {
+    for (int y = 0; y < RH; ++y)
+        for (int x = 0; x < RW; ++x) r.tiles[y][x] = (x == 0  y == 0  x == RW - 1 || y == RH - 1) ? 1 : 0;
+    if (r.door[0]) r.tiles[0][RW / 2 - 1] = r.tiles[0][RW / 2] = 3;
+    if (r.door[2]) r.tiles[RH - 1][RW / 2 - 1] = r.tiles[RH - 1][RW / 2] = 3;
+    if (r.door[3]) r.tiles[RH / 2 - 1][0] = r.tiles[RH / 2][0] = 3;
+    if (r.door[1]) r.tiles[RH / 2 - 1][RW - 1] = r.tiles[RH / 2][RW - 1] = 3;
+    bool bossRoom = (r.type == 2 && stage == STAGES);
+    if (bossRoom) {
+        int px[4] = {6, 17, 6, 17}, py[4] = {4, 4, 9, 9};
+        for (int i = 0; i < 4; ++i) r.tiles[py[i]][px[i]] = 2;
+        return;
+    }
+    if (r.type == 1) return;
+    int n = ri(2, 5);
+    for (int i = 0; i < n; ++i) {
+        int x = ri(4, RW - 5), y = ri(3, RH - 4);
+        if (std::abs(x - RW / 2) <= 1 && std::abs(y - RH / 2) <= 1) continue;  // центр свободен
+        r.tiles[y][x] = 2;
+        if (ri(0, 1) && x + 1 < RW - 4) r.tiles[y][x + 1] = 2;
+    }
+    if (r.type == 0) {
+        if (ri(0, 99) < 30) {
+            for (int tries = 0; tries < 30; ++tries) {
+                int x = ri(3, RW - 4), y = ri(3, RH - 4);
+                if (r.tiles[y][x] == 0) { Chest c; c.pos = Vec(x * TS + 8.f, y * TS + 8.f); r.chests.push_back(c); break; }
+}
+        }
+        if (ri(0, 99) < 22) {
+            for (int tries = 0; tries < 30; ++tries) {
+                int x = ri(3, RW - 4), y = ri(3, RH - 4);
+                if (r.tiles[y][x] == 0) { Pickup p; p.pos = Vec(x * TS + 8.f, y * TS + 8.f); r.pickups.push_back(p); break; }
+            }
+        }
+    }
+}
+
+void Game::enterRoom(int idx, int fromDir) {
+    cur = idx;
+    Room& r = rooms[cur];
+    en.clear(); spawnQ.clear(); pr.clear(); sl.clear(); bo.clear(); te.clear();
+    const float cx = RW * TS / 2.f, cy = RH * TS / 2.f;
+    switch (fromDir) {
+        case 0: pl.pos = Vec(cx, (RH - 2) * TS + 4.f); break;
+        case 1: pl.pos = Vec(TS + 10.f, cy); break;
+        case 2: pl.pos = Vec(cx, TS + 10.f); break;
+        case 3: pl.pos = Vec((RW - 2) * TS + 6.f, cy); break;
+        default: pl.pos = Vec(cx, cy); break;
+    }
+    camC = pl.pos;
+    if (!r.visited) {
+        r.visited = true;
+        if (r.type == 0 || r.type == 2) {
+            if (r.type == 2 && stage == STAGES) {
+                spawnBoss();
+            } else {
+                int n = std::min(12, 2 + stage + ri(0, 2) + (r.type == 2 ? 2 : 0));
+                int c1 = n;
+                if (stage >= 3) { c1 = (n + 1) / 2; r.wave2 = n - c1; }
+                spawnWave(c1);
+            }
+            r.closed = true;
+        } else {
+            r.cleared = true;
+        }
+    }
+}
+
+Vec Game::randFloorPos(float minDist) {
+    for (int i = 0; i < 80; ++i) {
+        Vec p(rf(2 * TS + 4, (RW - 2) * TS - 4), rf(2 * TS + 4, (RH - 2) * TS - 4));
+        if (boxBlocked(p.x, p.y, 9) || len(p - pl.pos) < minDist) continue;
+        return p;
+    }
+    return Vec(RW * TS / 2.f, RH * TS / 2.f - 30);
+}
+
+Enemy Game::makeEnemy(EType t, Vec p) {
+    Enemy e; e.id = nextId++; e.type = t; e.pos = p; e.spawnT = 0.6f; e.cd = rf(0.4f, 1.1f);
+    switch (t) {
+        case EType::Melee: e.hp = 50; e.dmg = 10; e.speed = 55; e.r = 6; break;
+        case EType::Ranged: e.hp = 30; e.dmg = 8; e.speed = 45; e.r = 6; break;
+        default: e.hp = 80; e.dmg = 5; e.speed = 38; e.r = 7; break;
+    }
+    e.maxHp = e.hp;
+    e.strafe = ri(0, 1) ? 1.f : -1.f;
+    return e;
+}
+
+void Game::spawnWave(int n) {
+    for (int i = 0; i < n; ++i) {
+        int roll = ri(0, 99);
+        EType t;
+        if (stage == 1) t = roll < 70 ? EType::Melee : EType::Ranged;
+        else if (stage == 2) t = roll < 45 ? EType::Melee : (roll < 75 ? EType::Ranged : EType::Shield);
+        else t = roll < 35 ? EType::Melee : (roll < 65 ? EType::Ranged : EType::Shield);
+        en.push_back(makeEnemy(t, randFloorPos(90)));
+    }
+}
+
+void Game::spawnBoss() {
+    bossId = static_cast<BossId>(ri(0, 4));
+    Enemy e; e.id = nextId++; e.type = EType::Boss; e.boss = bossId;
+    e.pos = Vec(RW * TS / 2.f, 4.5f * TS); e.spawnT = 1.5f; e.t = 2.f; e.t2 = 2.5f;
+    switch (bossId) {
+        case BossId::Brute: e.name = "Гигантский Громила"; e.hp = 650; e.r = 14; e.speed = 38; break;
+        case BossId::Ghost: e.name = "Призрак-Стрелок"; e.hp = 450; e.r = 10; e.speed = 0; e.t = 0.8f; break;
+        case BossId::Necro: e.name = "Некромант"; e.hp = 520; e.r = 10; e.speed = 40; break;
+        case BossId::Abyss: e.name = "Рыцарь Бездны"; e.hp = 650; e.r = 12; e.speed = 45; break;
+        default: e.name = "Хранитель Ядра"; e.hp = 900; e.r = 14; e.speed = 50; break;
+    }
+    e.maxHp = e.hp;
+    setBanner("БОСС: " + e.name);
+    en.push_back(e);
+}
+
+// ------------------------------- коллизии ----------------------------------
+bool Game::solidAt(float x, float y) const {
+    int tx = (int)std::floor(x / TS), ty = (int)std::floor(y / TS);
+    if (tx < 0  ty < 0  tx >= RW || ty >= RH) return true;
+    int t = rooms[cur].tiles[ty][tx];
+    return t == 1  t == 2  (t == 3 && rooms[cur].closed);
+}
+bool Game::boxBlocked(float x, float y, float hr) const {
+    return solidAt(x - hr, y - hr)  solidAt(x + hr, y - hr)  solidAt(x - hr, y + hr) || solidAt(x + hr, y + hr);
+}
+void Game::moveCol(Vec& p, Vec d, float hr) {
+    if (!boxBlocked(p.x + d.x, p.y, hr)) p.x += d.x;
+    if (!boxBlocked(p.x, p.y + d.y, hr)) p.y += d.y;
+}
+
+// ------------------------------- игрок -------------------------------------
+void Game::updatePlayer(float dt) {
+    pl.atkCd -= dt; pl.skillCd = std::max(0.f, pl.skillCd - dt);
+    pl.hitInv -= dt; pl.hitFlash -= dt; pl.swingT -= dt;
+    if (pl.skillT > 0) pl.skillT -= dt;
+    if (pl.cls == Cls::Mage) pl.mana = std::min(pl.maxMana, pl.mana + 10.f * dt);
+
+    Vec mw = win.mapPixelToCoords(sf::Mouse::getPosition(win), worldView);
+    pl.aimAng = angOf(mw - pl.pos);
+
+    if (pl.dashing) {
+        Vec before = pl.pos;
+        moveCol(pl.pos, pl.dashDir * 720.f * dt, 5);
+        pl.dashLeft -= dt;
+        addBoom(pl.pos, 7, 0.2f, Col(160, 120, 255));
+        for (auto& e : en)
+            if (e.alive && e.spawnT <= 0 && len(e.pos - pl.pos) < e.r + 9 &&
+                std::find(pl.dashHit.begin(), pl.dashHit.end(), e.id) == pl.dashHit.end()) {
+                pl.dashHit.push_back(e.id);
+                hitEnemy(e, 30, pl.pos - pl.dashDir * 4.f, Fx::None, 80);
+            }
+        if (pl.dashLeft <= 0 || len(pl.pos - before) < 0.1f) { pl.dashing = false; pl.hitInv = std::max(pl.hitInv, 0.15f); }
+        return;
+    }
+    Vec in(0, 0);
+    if (sf::Keyboard::isKeyPressed(sf::Keyboard::W) || sf::Keyboard::isKeyPressed(sf::Keyboard::Up)) in.y -= 1;
+    if (sf::Keyboard::isKeyPressed(sf::Keyboard::S) || sf::Keyboard::isKeyPressed(sf::Keyboard::Down)) in.y += 1;
+    if (sf::Keyboard::isKeyPressed(sf::Keyboard::A) || sf::Keyboard::isKeyPressed(sf::Keyboard::Left)) in.x -= 1;
+    if (sf::Keyboard::isKeyPressed(sf::Keyboard::D) || sf::Keyboard::isKeyPressed(sf::Keyboard::Right)) in.x += 1;
+    moveCol(pl.pos, norm(in) * pl.speed * dt, 5);
+    if (sf::Mouse::isButtonPressed(sf::Mouse::Left)) playerAttack();
+}
+
+void Game::playerAttack() {
+    if (pl.atkCd > 0) return;
+    Weapon& w = pl.w;
+    if (w.mana > 0) {
+        if (pl.mana < w.mana) return;
+        pl.mana -= w.mana;
+    }
+    bool rage = pl.cls == Cls::Knight && pl.skillT > 0;
+    pl.atkCd = w.interval / (rage ? 1.5f : 1.f);
+    float aim = pl.aimAng;
+    if (w.kind == WKind::Melee) {
+        float arcR = w.arc * PI / 180.f;
+        pl.swingT = pl.swingDur = 0.15f; pl.swingDir = -pl.swingDir;
+        Slash s{pl.pos, aim, arcR, w.reach, 0.16f, 0.16f, alpha(w.col, 190)};
+        sl.push_back(s);
+        for (auto& e : en) {
+            if (!e.alive || e.spawnT > 0) continue;
+            Vec d = e.pos - pl.pos;
+            float dist = len(d);
+            if (dist <= w.reach + e.r && std::fabs(angDiff(angOf(d), aim)) <= arcR / 2 + e.r / std::max(dist, 1.f)) {
+                bool crit = w.crit > 0 && rf(0, 1) < w.crit;
+                hitEnemy(e, w.dmg * (crit ? 2.5f : 1.f), pl.pos, w.fx, w.knock, crit);
+            }
+        }
+        if (w.wave) {
+            Proj p; p.pos = pl.pos + dirA(aim) * 10.f; p.vel = dirA(aim) * 210.f; p.dmg = 12; p.life = 0.45f;
+            p.r = 5; p.friendly = true; p.pierce = true; p.col = w.col; pr.push_back(p);
+        }
+    } else {
+        for (int i = 0; i < w.count; ++i) {
+            float a = aim;
+            if (w.count > 1) a += (-w.spread / 2 + i * w.spread / (w.count - 1)) * PI / 180.f;
+            else a += rf(-w.spread / 2, w.spread / 2) * PI / 180.f;
+            Vec off(0, 0);
+            if (w.icon == 5) { pl.alt = !pl.alt; off = dirA(aim + PI / 2) * (pl.alt ? 4.f : -4.f); }  // парные пистолеты
+            Proj p; p.pos = pl.pos + dirA(aim) * 8.f + off; p.vel = dirA(a) * w.speed; p.dmg = w.dmg;
+            p.life = w.life; p.r = w.icon == 3 ? 3.f : 3.f; p.friendly = true; p.pierce = w.pierce;
+            p.fx = w.fx; p.aoe = w.aoe; p.col = w.col; pr.push_back(p);
+        }
+    }
+}
+void Game::useSkill() {
+    if (scene != Scene::Game  pl.skillCd > 0  pl.dashing) return;
+    pl.skillCd = CLASSES[(int)pl.cls].cd;
+    switch (pl.cls) {
+        case Cls::Knight:
+            pl.skillT = 5.f;
+            addText(pl.pos + Vec(0, -14), "Щит и Сокрушение!", Col(140, 210, 255), 20);
+            break;
+        case Cls::Mage:
+            for (int i = 0; i < 8; ++i) {
+                float a = pl.aimAng + i * PI / 4;
+                Proj p; p.pos = pl.pos + dirA(a) * 8.f; p.vel = dirA(a) * 130.f; p.dmg = 20; p.life = 0.9f; p.r = 4;
+                p.friendly = true; p.aoe = 26; p.fx = Fx::Burn; p.col = Col(255, 120, 30); pr.push_back(p);
+            }
+            addBoom(pl.pos, 20, 0.3f, Col(255, 150, 40));
+            break;
+        case Cls::Rogue:
+            pl.dashing = true; pl.dashLeft = 0.15f; pl.dashDir = dirA(pl.aimAng); pl.dashHit.clear();
+            break;
+    }
+}
+
+void Game::hurtPlayer(float dmg) {
+    if (victoryT >= 0  pl.dashing  pl.hitInv > 0 || (pl.cls == Cls::Knight && pl.skillT > 0)) return;
+    float taken = std::max(1.f, dmg - pl.armor * 0.5f);
+    pl.hp -= taken; pl.hitInv = 0.45f; pl.hitFlash = 0.2f; shake = 0.2f;
+    addText(pl.pos + Vec(0, -12), "-" + std::to_string((int)std::round(taken)), Col(255, 80, 80));
+    if (pl.hp <= 0) { pl.hp = 0; scene = Scene::Defeat; }  // пермасмерть: забег сбрасывается при новом старте
+}
+
+// ------------------------------- враги -------------------------------------
+int Game::minions() const {
+    int n = 0;
+    for (auto& e : en) if (e.alive && e.type != EType::Boss) ++n;
+    return n;
+}
+
+bool Game::hitEnemy(Enemy& e, float dmg, Vec src, Fx fx, float knock, bool crit) {
+    if (!e.alive  e.spawnT > 0  e.invT > 0) return false;
+    if (e.type == EType::Boss && e.boss == BossId::Ghost && e.alphaV < 0.6f) return false;
+    if (e.type == EType::Shield && std::fabs(angDiff(angOf(src - e.pos), e.facing)) < 75.f * PI / 180.f) {
+        addText(e.pos + Vec(0, -12), "Блок", Col(190, 200, 220), 16);  // щит блокирует 100% урона спереди
+        addBoom(e.pos + dirA(e.facing) * 10.f, 6, 0.15f, Col(255, 255, 255));
+        return false;
+    }
+    e.hp -= dmg; e.flash = 0.12f;
+    addText(e.pos + Vec(rf(-4, 4), -12), std::to_string((int)std::round(dmg)) + (crit ? "!" : ""), crit ? Col(255, 220, 60) : Col::White, crit ? 22 : 18);
+    if (fx == Fx::Burn) e.burnT = 3.f;
+    if (fx == Fx::Slow) e.slowT = 2.5f;
+    if (e.type != EType::Boss && knock > 0) { e.kb = norm(e.pos - src) * knock; e.knockT = 0.15f; }
+    if (e.hp <= 0) killEnemy(e);
+    return true;
+}
+
+void Game::dot(Enemy& e, float dmg) {
+    e.hp -= dmg; e.flash = 0.08f;
+    addText(e.pos + Vec(rf(-4, 4), -10), std::to_string((int)dmg), Col(255, 150, 50), 14);
+    if (e.hp <= 0) killEnemy(e);
+}
+
+void Game::killEnemy(Enemy& e) {
+    if (!e.alive) return;
+    e.alive = false; lastKill = e.pos;
+    addBoom(e.pos, e.type == EType::Boss ? 40.f : 12.f, 0.4f, Col(255, 200, 120));
+    if (e.type == EType::Boss) {
+        victoryT = 2.2f; shake = 0.6f;
+        for (auto& o : en) if (o.id != e.id) o.alive = false;
+        for (auto& q : pr) q.dead = true;  // нельзя clear() — вызывается из цикла по снарядам
+        te.clear(); spawnQ.clear();
+        setBanner("Босс повержен!");
+    }
+}
+
+void Game::shoot(Vec pos, float ang, float spd, float dmg, Col c, float r, float life) {
+    Proj p; p.pos = pos; p.vel = dirA(ang) * spd; p.dmg = dmg; p.r = r; p.life = life; p.friendly = false; p.col = c;
+    pr.push_back(p);
+}
+
+void Game::updateEnemy(Enemy& e, float dt) {
+    if (!e.alive) return;
+    if (e.spawnT > 0) { e.spawnT -= dt; return; }
+    e.flash -= dt; e.cd -= dt; e.invT -= dt;
+    if (e.burnT > 0) { e.burnT -= dt; e.burnTick -= dt; if (e.burnTick <= 0) { e.burnTick = 0.5f; dot(e, 3); if (!e.alive) return; } }
+    if (e.slowT > 0) e.slowT -= dt;
+if (e.knockT > 0) {
+        e.knockT -= dt; moveCol(e.pos, e.kb * dt, e.r * 0.8f); e.kb = e.kb * (1.f - std::min(1.f, dt * 6.f));
+        return;
+    }
+    if (e.type == EType::Boss) { updateBoss(e, dt); return; }
+    float sp = e.speed * (e.slowT > 0 ? 0.5f : 1.f);
+    Vec toP = pl.pos - e.pos; float d = len(toP); Vec dir = norm(toP);
+    switch (e.type) {
+        case EType::Melee:  // идёт напрямую и бьёт вплотную
+            if (d > 12) moveCol(e.pos, dir * sp * dt, e.r * 0.8f);
+            if (d < 17 && e.cd <= 0) { hurtPlayer(e.dmg); e.cd = 1.0f; addBoom(pl.pos, 8, 0.15f, Col(255, 90, 90)); }
+            break;
+        case EType::Ranged:  // держит дистанцию, стреляет каждые 1.5 с
+            if (d < 75) moveCol(e.pos, dir * -sp * dt, e.r * 0.8f);
+            else if (d > 115) moveCol(e.pos, dir * sp * dt, e.r * 0.8f);
+            else moveCol(e.pos, Vec(-dir.y, dir.x) * e.strafe * sp * 0.6f * dt, e.r * 0.8f);
+            if (e.cd <= 0) { shoot(e.pos, angOf(toP), 95, e.dmg, Col(190, 110, 255)); e.cd = 1.5f; }
+            break;
+        default: {  // щитоносец: поворачивается с задержкой
+            float diff = angDiff(angOf(toP), e.facing), mx = 1.5f * dt;
+            e.facing += std::max(-mx, std::min(mx, diff));
+            moveCol(e.pos, dirA(e.facing) * sp * dt, e.r * 0.8f);
+            if (d < 20 && e.cd <= 0) { hurtPlayer(e.dmg); e.cd = 1.2f; }
+        } break;
+    }
+}
+
+void Game::updateBoss(Enemy& e, float dt) {
+    Vec toP = pl.pos - e.pos; float d = len(toP); Vec dir = norm(toP); float ang = angOf(toP);
+    float sp = e.speed * (e.slowT > 0 ? 0.6f : 1.f);
+    bool enr = e.hp < e.maxHp * 0.5f;
+    auto chase = [&](float s) { if (d > e.r + 6) moveCol(e.pos, dir * s * dt, e.r * 0.8f); };
+    auto contact = [&](float dmg) { if (d < e.r + 7 && e.cd <= 0) { hurtPlayer(dmg); e.cd = 1.f; } };
+    switch (e.boss) {
+        case BossId::Brute: {  // медленные мощные AoE-удары
+            sp *= enr ? 1.5f : 1.f;
+            if (e.state == 0) {
+                chase(sp); contact(12); e.t -= dt;
+                if (e.t <= 0 && d < 140) { e.state = 1; e.t = 0.9f; e.target = e.pos; addTele(e.pos, enr ? 64.f : 52.f, 0.9f); }
+            } else if (e.state == 1) {
+                e.t -= dt;
+                if (e.t <= 0) {
+                    float R = enr ? 64.f : 52.f;
+                    addBoom(e.target, R, 0.35f, Col(255, 140, 50)); shake = 0.4f;
+                    if (len(pl.pos - e.target) < R) hurtPlayer(25);
+                    if (enr) for (int i = 0; i < 10; ++i) shoot(e.pos, i * 2 * PI / 10, 90, 10, Col(255, 150, 60));
+                    e.state = 2; e.t = 0.8f;
+                }
+            } else { e.t -= dt; if (e.t <= 0) { e.state = 0; e.t = enr ? 1.4f : 2.6f; } }
+        } break;
+        case BossId::Ghost: {  // телепорты + веерные залпы
+            if (e.state == 0) {
+                e.alphaV = std::max(0.f, e.alphaV - dt * 4); e.t -= dt;
+                if (e.t <= 0) { e.pos = randFloorPos(70); e.state = 1; e.t = 0.45f; }
+            } else if (e.state == 1) {
+                e.alphaV = std::min(1.f, e.alphaV + dt * 3); e.t -= dt;
+                if (e.t <= 0) { e.state = 2; e.t = 0.35f; e.cnt = enr ? 3 : 2; }
+            } else {
+                e.t -= dt;
+                if (e.t <= 0) {
+                    int n = enr ? 9 : 7; float spread = PI * 0.45f;
+                    for (int i = 0; i < n; ++i) shoot(e.pos, ang + (i - (n - 1) / 2.f) * (spread / (n - 1)), 115, 10, Col(170, 220, 255));
+                    if (--e.cnt > 0) e.t = 0.55f; else { e.state = 0; e.t = 0.5f; }
+                }
+            }
+        } break;
+        case BossId::Necro: {  // призыв волн мелких мобов
+            if (e.state == 0) {
+                if (d < 90) moveCol(e.pos, dir * -sp * dt, e.r * 0.8f); else if (d > 150) chase(sp);
+e.t -= dt; e.t2 -= dt;
+                if (e.t <= 0) { shoot(e.pos, ang, 85, 12, Col(160, 60, 210), 4); e.t = enr ? 1.4f : 2.2f; }
+                if (e.t2 <= 0 && minions() < 8) { e.state = 1; e.t3 = 0.9f; addTele(e.pos, 36, 0.9f); }
+            } else {
+                e.t3 -= dt;
+                if (e.t3 <= 0) {
+                    for (int i = 0; i < 3; ++i) {
+                        Vec p = e.pos + dirA(rf(0, 2 * PI)) * 28.f;
+                        if (boxBlocked(p.x, p.y, 8)) p = randFloorPos(40);
+                        spawnQ.push_back(makeEnemy(ri(0, 1) ? EType::Melee : EType::Ranged, p));
+                    }
+                    addBoom(e.pos, 36, 0.4f, Col(120, 255, 120));
+                    e.state = 0; e.t2 = enr ? 4.f : 6.f;
+                }
+            }
+        } break;
+        case BossId::Abyss: {  // таранящие рывки через арену
+            auto aim = [&](float t) { e.state = 1; e.t = t; e.dirv = dir; addLine(e.pos, ang, 420, t); };
+            if (e.state == 0) {
+                chase(sp * 0.8f); contact(12); e.t -= dt;
+                if (e.t <= 0) { e.cnt = enr ? 2 : 1; aim(0.8f); }
+            } else if (e.state == 1) {
+                e.t -= dt;
+                if (e.t <= 0) { e.state = 2; e.t = 0.9f; e.hitDone = false; }
+            } else if (e.state == 2) {
+                e.t -= dt; Vec before = e.pos;
+                moveCol(e.pos, e.dirv * 290.f * dt, e.r * 0.8f);
+                bool stuck = len(e.pos - before) < 290.f * dt * 0.5f;
+                if (!e.hitDone && d < e.r + 7) { hurtPlayer(22); e.hitDone = true; }
+                if (stuck || e.t <= 0) {
+                    shake = 0.3f;
+                    if (e.cnt > 1) { --e.cnt; aim(0.5f); } else { e.state = 3; e.t = 1.3f; }
+                }
+            } else { e.t -= dt; if (e.t <= 0) { e.state = 0; e.t = 1.0f; } }  // оглушён — уязвим
+        } break;
+        default: {  // Хранитель Ядра: 3 фазы (ближний бой + магия)
+            int ph = e.hp > e.maxHp * 0.66f ? 1 : (e.hp > e.maxHp * 0.33f ? 2 : 3);
+            if (ph != e.phase) {
+                e.phase = ph; e.invT = 1.2f; e.state = 0; e.t = 1.5f; e.t2 = 1.5f;
+                addBoom(e.pos, 50, 0.6f, Col(80, 240, 255)); shake = 0.4f;
+                addText(e.pos + Vec(0, -24), "ФАЗА " + std::to_string(ph), Col(255, 215, 80), 26);
+                return;
+            }
+            bool melee = ph != 2, magic = ph != 1;
+            float s2 = sp * (ph == 3 ? 1.3f : 1.f);
+            if (e.state == 0) {
+                if (melee) chase(s2);
+                else { if (d < 85) moveCol(e.pos, dir * -s2 * dt, e.r * 0.8f); else if (d > 130) chase(s2); }
+            }
+            if (melee) {
+                contact(12);
+                if (e.state == 0) {
+                    e.t -= dt;
+                    if (e.t <= 0 && d < 90) { e.state = 1; e.t = 0.6f; addTele(e.pos, 42, 0.6f); e.target = e.pos; }
+                } else {
+                    e.t -= dt;
+                    if (e.t <= 0) {
+                        addBoom(e.target, 42, 0.3f, Col(80, 240, 255)); shake = 0.3f;
+                        if (len(pl.pos - e.target) < 42) hurtPlayer(16);
+                        e.state = 0; e.t = ph == 3 ? 2.2f : 3.f;
+                    }
+                }
+            }
+            if (magic) {
+                e.t2 -= dt;
+                if (e.t2 <= 0) {
+                    e.t2 = ph == 3 ? 1.8f : 2.2f; ++e.cnt;
+                    if (e.cnt % 2 == 0) for (int i = 0; i < 12; ++i) shoot(e.pos, i * 2 * PI / 12 + e.cnt, 85, 10, Col(120, 230, 255));
+                    else for (int i = -1; i <= 1; ++i) shoot(e.pos, ang + i * 0.22f, 120, 12, Col(255, 220, 90));
+                }
+            }
+        } break;
+    }
+}
+
+// ------------------------------- снаряды -----------------------------------
+void Game::explode(const Proj& p) {
+    addBoom(p.pos, p.aoe, 0.3f, p.col);
+    for (auto& e : en)
+        if (e.alive && len(e.pos - p.pos) < p.aoe + e.r) hitEnemy(e, p.dmg, p.pos, p.fx, 40);
+}
+void Game::updateProjs(float dt) {
+    for (auto& p : pr) {
+        if (p.dead) continue;
+        p.life -= dt; p.pos += p.vel * dt;
+        if (p.life <= 0 || solidAt(p.pos.x, p.pos.y)) {
+            p.dead = true;
+            if (p.friendly && p.aoe > 0) explode(p);
+            continue;
+        }
+        if (p.friendly) {
+            for (auto& e : en) {
+                if (!e.alive || e.spawnT > 0 || len(e.pos - p.pos) >= e.r + p.r) continue;
+                if (std::find(p.hit.begin(), p.hit.end(), e.id) != p.hit.end()) continue;
+                p.hit.push_back(e.id);
+                if (p.aoe > 0) { explode(p); p.dead = true; break; }
+                hitEnemy(e, p.dmg, p.pos, p.fx, 40);
+                if (!p.pierce) { p.dead = true; break; }
+            }
+        } else if (len(pl.pos - p.pos) < 5 + p.r) {
+            hurtPlayer(p.dmg); p.dead = true;
+        }
+    }
+    pr.erase(std::remove_if(pr.begin(), pr.end(), [](const Proj& p) { return p.dead; }), pr.end());
+}
