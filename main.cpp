@@ -1,7 +1,7 @@
 // =============================================================================
 //  PIXEL ROGUE — 2D Pixel-Art Roguelike (offline), C++17 + SFML 2.6
 //  Все спрайты генерируются в коде (внешние ассеты не нужны, кроме шрифта).
-//  Управление: WASD — движение, мышь — прицел, ЛКМ — атака,
+//  Управление: WASD — движение, мышь — прицел, ЛКМ, J, F — атака,
 //              ПРОБЕЛ / ПКМ — навык, E — взаимодействие, Esc — пауза.
 // =============================================================================
 #include <SFML/Graphics.hpp>
@@ -33,6 +33,7 @@ constexpr float VW = 320.f, VH = 180.f; // виртуальное разреше
 constexpr int SCALE = 4;
 constexpr float PI = 3.14159265f;
 constexpr int STAGES = 5;
+constexpr int SHOP_EVERY = 5;  // магазин появляется раз в 5 этапов (в одной из комнат)
 
 // ------------------------------- утилиты -----------------------------------
 static std::mt19937 g_rng{std::random_device{}()};
@@ -77,6 +78,7 @@ struct Weapon {
     float speed = 0, life = 0, spread = 0, mana = 0, aoe = 0, crit = 0;
     int count = 1, icon = 0;
     bool pierce = false, wave = false;
+    int tier = 0;  // 0 стартовое, 1 обычное, 2 редкое, 3 эпическое
     Fx fx = Fx::None;
     Col col = Col(200, 200, 210);
 };
@@ -116,7 +118,41 @@ static std::vector<Weapon> weaponPool(Cls c) {
         w = mel("Скрытые клинки", 18, 0.25f, 18, 70, 15, 0, Col(110, 110, 130)); w.crit = 0.35f; v.push_back(w);
         w = prj("Парные пистолеты", 9, 0.15f, 260, 0.7f, 5, Col(255, 220, 120)); w.spread = 5; v.push_back(w);
     }
+    static const std::map<std::string, int> T = {
+        {"Двуручный меч", 3}, {"Боевой топор", 2}, {"Булава", 2}, {"Энергетический клинок", 3},
+        {"Посох огня", 2}, {"Посох льда", 2}, {"Посох молнии", 3}, {"Магический фолиант", 3}, {"Дальнобойный жезл", 1},
+        {"Метательные ножи", 1}, {"Сюрикены", 2}, {"Лёгкий арбалет", 3}, {"Скрытые клинки", 2}, {"Парные пистолеты", 3}};
+    for (auto& w : v) { auto it = T.find(w.name); w.tier = it != T.end() ? it->second : 1; }
     return v;
+}
+// --- ранги, цены, описания
+static int tierPrice(int t) { return t <= 1 ? 20 : (t == 2 ? 40 : 70); }  // хорошее оружие — дорого
+static const char* tierName(int t) { static const char* n[] = {"Стартовое", "Обычное", "Редкое", "Эпическое"}; return n[std::max(0, std::min(3, t))]; }
+static Col tierColor(int t) { static const Col c[] = {Col(190, 190, 200), Col(235, 235, 235), Col(110, 170, 255), Col(210, 120, 255)}; return c[std::max(0, std::min(3, t))]; }
+static float wDps(const Weapon& w) { return w.dmg * w.count / std::max(0.05f, w.interval); }
+static std::string f0(float v) { return std::to_string((int)std::round(v)); }
+static std::string f1(float v) { char b[24]; std::snprintf(b, sizeof b, "%.1f", v); return b; }
+static std::string wExtras(const Weapon& w) {
+    std::vector<std::string> v;
+    v.push_back(w.kind == WKind::Melee ? "ближний бой" : "дальний бой");
+    if (w.count > 1) v.push_back("веер x" + std::to_string(w.count));
+    if (w.pierce) v.push_back("пробивает");
+    if (w.fx == Fx::Burn) v.push_back("поджог");
+    if (w.fx == Fx::Slow) v.push_back("замедление");
+    if (w.aoe > 0) v.push_back("взрыв");
+    if (w.wave) v.push_back("волна энергии");
+    if (w.knock >= 150) v.push_back("сильный отброс");
+    if (w.crit > 0) v.push_back("крит " + f0(w.crit * 100) + "%");
+    if (w.mana > 0) v.push_back("мана " + f0(w.mana));
+    std::string r;
+    for (size_t k = 0; k < v.size(); ++k) r += (k ? ", " : "") + v[k];
+    return r;
+}
+static Weapon rollWeapon(Cls c) {
+    auto pool = weaponPool(c);
+    Weapon w = pool[ri(0, (int)pool.size() - 1)];
+    w.dmg = std::round(w.dmg * rf(0.95f, 1.2f));
+    return w;
 }
 
 // ------------------------------- сущности ----------------------------------
@@ -126,6 +162,7 @@ struct Player {
     float hp = 100, maxHp = 100, armor = 0, speed = 80, mana = 100, maxMana = 100;
     Weapon w;
     float atkCd = 0, skillCd = 0, skillT = 0, hitInv = 0, hitFlash = 0, aimAng = 0;
+    float armorCur = 0, armorMax = 0, armorT = 0;  // броня — тратится и восстанавливается
     float swingT = 0, swingDur = 0.15f, swingDir = 1;
     bool dashing = false, skinned = false, alt = false;
     Vec dashDir{1, 0};
@@ -142,7 +179,7 @@ struct Enemy {
     float cd = 0, flash = 0, burnT = 0, burnTick = 0, slowT = 0, knockT = 0, facing = 0;
     float spawnT = 0.6f, t = 0, t2 = 0, t3 = 0, invT = 0, alphaV = 1;
     int state = 0, cnt = 0, phase = 1;
-    bool alive = true, hitDone = false;
+    bool alive = true, hitDone = false, loot = true;
     float strafe = 1;
     std::string name;
 };
@@ -159,7 +196,10 @@ struct Slash { Vec pos; float ang, arc, reach, t, maxT; Col col; };
 struct Boom { Vec pos; float r, t, maxT; Col col; };
 struct Tele { Vec pos; float r, ang, length, t, maxT; bool line; };
 struct FText { Vec pos; std::string s; float t; Col c; unsigned size; };
-struct Chest { Vec pos; bool open = false; };
+struct Chest {  // kind: 0 сундук, 1 товар-оружие, 2 зелье
+    Vec pos; bool open = false; int kind = 0; Weapon w; int price = 0; float heal = 0; bool sold = false;
+};
+struct Coin { Vec pos; float t = 0; };
 struct Pickup { Vec pos; float heal = 20; bool taken = false; };
 
 struct Room {
@@ -235,6 +275,10 @@ static const std::vector<std::string> P_CHEST_OPEN = {
     "........", "........", "........", ".ooooooo", ".obbbbbb", ".ooooooo", ".odddddd", ".odddyyy",
     ".obbbbbb", ".obbbbbb", ".ooooooo", "........", "........", "........", "........", "........"};
 
+static const std::vector<std::string> P_POTION = {
+    "........", "........", "......oo", "......ow", ".....ooo", "....orrr", "...orwrr", "...orrrr",
+    "...orrrr", "...orrrr", "....orrr", ".....ooo", "........", "........", "........", "........"};
+
 static sf::Texture halfTex(const std::vector<std::string>& half, const Pal& pal) {
     sf::Image img; img.create(16, 16, Col::Transparent);
     for (int y = 0; y < 16 && y < (int)half.size(); ++y)
@@ -282,7 +326,7 @@ static sf::Texture tileTex(int kind, int variant) {
 }
 
 struct Assets {
-    sf::Texture cls[3][2], melee, ranged, shield, boss[5], floor[2], wall, obst, doorO, doorC, chestC, chestO, heart;
+    sf::Texture cls[3][2], melee, ranged, shield, boss[5], floor[2], wall, obst, doorO, doorC, chestC, chestO, heart, merchant, potion[2];
     Assets() {
         auto C = [](int r, int g, int b) { return Col(r, g, b); };
         const Col O = C(20, 16, 28), W = C(235, 238, 248), E = C(25, 25, 35), SK = C(240, 192, 152);
@@ -308,6 +352,9 @@ struct Assets {
         wall = tileTex(1, 0); obst = tileTex(2, 0); doorO = tileTex(3, 0); doorC = tileTex(4, 0);
         Pal chestP = {{'o', O}, {'b', C(150, 95, 45)}, {'y', C(240, 200, 70)}, {'d', C(40, 25, 20)}};
         chestC = H(P_CHEST, chestP); chestO = H(P_CHEST_OPEN, chestP);
+        merchant = H(P_MAGE, {{'o', O}, {'b', C(150, 100, 40)}, {'s', SK}, {'e', E}, {'a', C(60, 120, 70)}, {'y', C(255, 215, 80)}});
+        potion[0] = H(P_POTION, {{'o', O}, {'r', C(220, 50, 70)}, {'w', C(255, 200, 210)}});
+        potion[1] = H(P_POTION, {{'o', O}, {'r', C(60, 200, 110)}, {'w', C(200, 255, 220)}});
         heart = H(P_HEART, {{'o', O}, {'r', C(225, 50, 70)}, {'w', C(255, 190, 200)}});
     }
 };
@@ -372,6 +419,8 @@ private:
     std::vector<Tele> te;
     std::vector<FText> ft;
     BossId bossId = BossId::Brute;
+    std::vector<Coin> coinsV;
+    int gold = 0;
     float victoryT = -1, shake = 0, bannerT = 0, timeAcc = 0;
     Vec camC{192, 112}, camSnap{192, 112}, lastKill{192, 112};
     std::string banner;
@@ -391,6 +440,10 @@ private:
     void genStage();
     void buildRoom(Room& r);
     void enterRoom(int idx, int fromDir);
+    void buildShop(Room& r);
+    void stageBanner();
+    const Chest* standNear() const;
+    void drawStandPanel(const Chest& c);
     Enemy makeEnemy(EType t, Vec p);
     void spawnWave(int n);
     void spawnBoss();
@@ -550,6 +603,8 @@ void Game::startRun() {
     pl.cls = static_cast<Cls>(selCls);
     pl.maxHp = pl.hp = cd.hp;
     pl.armor = cd.armor;
+    pl.armorMax = pl.armorCur = cd.armor * 10.f;  // «щит» = статы брони x10
+    gold = 0; coinsV.clear();
     pl.speed = cd.speed;
     pl.w = startWeapon(pl.cls);
     pl.skinned = useSkin && save.skin[selCls];
@@ -557,7 +612,7 @@ void Game::startRun() {
     victoryT = -1;
     genStage();
     enterRoom(0, -1);
-    setBanner("Этап 1/5");
+    stageBanner();
     scene = Scene::Game;
 }
 
@@ -592,6 +647,11 @@ void Game::genStage() {
     int best = 1;
     for (size_t i = 1; i < rooms.size(); ++i) if (dist[i] > dist[best]) best = (int)i;
     rooms[best].type = 2;
+    if (stage % SHOP_EVERY == 0) {  // магазин: раз в 5 этапов, в одной из обычных комнат
+        std::vector<int> cand;
+        for (size_t i = 1; i < rooms.size(); ++i) if (rooms[i].type == 0) cand.push_back((int)i);
+        if (!cand.empty()) rooms[cand[ri(0, (int)cand.size() - 1)]].type = 3;
+    }
     for (auto& r : rooms) buildRoom(r);
     // хотя бы один сундук на этапе
     bool anyChest = false;
@@ -604,7 +664,7 @@ void Game::genStage() {
         Room& r = rooms[normal[ri(0, (int)normal.size() - 1)]];
         for (int tries = 0; tries < 50; ++tries) {
             int x = ri(3, RW - 4), y = ri(3, RH - 4);
-            if (r.tiles[y][x] == 0) { Chest c; c.pos = Vec(x * TS + 8.f, y * TS + 8.f); r.chests.push_back(c); break; }
+            if (r.tiles[y][x] == 0) { Chest c; c.pos = Vec(x * TS + 8.f, y * TS + 8.f); c.w = rollWeapon(pl.cls); r.chests.push_back(c); break; }
         }
     }
 }
@@ -622,6 +682,7 @@ void Game::buildRoom(Room& r) {
         for (int i = 0; i < 4; ++i) r.tiles[py[i]][px[i]] = 2;
         return;
     }
+    if (r.type == 3) { buildShop(r); return; }
     if (r.type == 1) return;
     int n = ri(2, 5);
     for (int i = 0; i < n; ++i) {
@@ -634,7 +695,7 @@ void Game::buildRoom(Room& r) {
         if (ri(0, 99) < 30) {
             for (int tries = 0; tries < 30; ++tries) {
                 int x = ri(3, RW - 4), y = ri(3, RH - 4);
-                if (r.tiles[y][x] == 0) { Chest c; c.pos = Vec(x * TS + 8.f, y * TS + 8.f); r.chests.push_back(c); break; }
+                if (r.tiles[y][x] == 0) { Chest c; c.pos = Vec(x * TS + 8.f, y * TS + 8.f); c.w = rollWeapon(pl.cls); r.chests.push_back(c); break; }
             }
         }
         if (ri(0, 99) < 22) {
@@ -649,6 +710,7 @@ void Game::buildRoom(Room& r) {
 void Game::enterRoom(int idx, int fromDir) {
     cur = idx;
     Room& r = rooms[cur];
+    gold += (int)coinsV.size(); coinsV.clear();  // неподобранные монеты достаются игроку при выходе
     en.clear(); spawnQ.clear(); pr.clear(); sl.clear(); bo.clear(); te.clear();
     const float cx = RW * TS / 2.f, cy = RH * TS / 2.f;
     switch (fromDir) {
@@ -744,6 +806,8 @@ void Game::moveCol(Vec& p, Vec d, float hr) {
 void Game::updatePlayer(float dt) {
     pl.atkCd -= dt; pl.skillCd = std::max(0.f, pl.skillCd - dt);
     pl.hitInv -= dt; pl.hitFlash -= dt; pl.swingT -= dt;
+    pl.armorT -= dt;
+    if (pl.armorT <= 0 && pl.armorCur < pl.armorMax) pl.armorCur = std::min(pl.armorMax, pl.armorCur + 6.f * dt);
     if (pl.skillT > 0) pl.skillT -= dt;
     if (pl.cls == Cls::Mage) pl.mana = std::min(pl.maxMana, pl.mana + 10.f * dt);
 
@@ -853,9 +917,12 @@ void Game::useSkill() {
 
 void Game::hurtPlayer(float dmg) {
     if (victoryT >= 0 || pl.dashing || pl.hitInv > 0 || (pl.cls == Cls::Knight && pl.skillT > 0)) return;
-    float taken = std::max(1.f, dmg - pl.armor * 0.5f);
-    pl.hp -= taken; pl.hitInv = 0.45f; pl.hitFlash = 0.2f; shake = 0.2f;
-    addText(pl.pos + Vec(0, -12), "-" + std::to_string((int)std::round(taken)), Col(255, 80, 80));
+    float toArmor = std::min(pl.armorCur, dmg), toHp = dmg - toArmor;
+    pl.armorCur -= toArmor; pl.hp -= toHp;
+    pl.armorT = 3.f;  // броня восстанавливается после 3 с без урона
+    pl.hitInv = 0.45f; pl.hitFlash = 0.2f; shake = 0.2f;
+    if (toArmor > 0.5f) addText(pl.pos + Vec(-8, -12), "-" + f0(toArmor), Col(120, 170, 255));
+    if (toHp > 0.5f) addText(pl.pos + Vec(8, -12), "-" + f0(toHp), Col(255, 80, 80));
     if (pl.hp <= 0) { pl.hp = 0; scene = Scene::Defeat; }  // пермасмерть: забег сбрасывается при новом старте
 }
 
@@ -893,6 +960,9 @@ void Game::killEnemy(Enemy& e) {
     if (!e.alive) return;
     e.alive = false; lastKill = e.pos;
     addBoom(e.pos, e.type == EType::Boss ? 40.f : 12.f, 0.4f, Col(255, 200, 120));
+    if (e.type != EType::Boss && e.loot && ri(0, 1)) {  // 0–1 монета с врага
+        Coin c; c.pos = e.pos + Vec(rf(-4, 4), rf(-4, 4)); coinsV.push_back(c);
+    }
     if (e.type == EType::Boss) {
         victoryT = 2.2f; shake = 0.6f;
         for (auto& o : en) if (o.id != e.id) o.alive = false;
@@ -991,7 +1061,9 @@ void Game::updateBoss(Enemy& e, float dt) {
                     for (int i = 0; i < 3; ++i) {
                         Vec p = e.pos + dirA(rf(0, 2 * PI)) * 28.f;
                         if (boxBlocked(p.x, p.y, 8)) p = randFloorPos(40);
-                        spawnQ.push_back(makeEnemy(ri(0, 1) ? EType::Melee : EType::Ranged, p));
+                        Enemy m = makeEnemy(ri(0, 1) ? EType::Melee : EType::Ranged, p);
+                        m.loot = false;  // призванные миньоны без добычи (нет фарма монет)
+                        spawnQ.push_back(m);
                     }
                     addBoom(e.pos, 36, 0.4f, Col(120, 255, 120));
                     e.state = 0; e.t2 = enr ? 4.f : 6.f;
@@ -1105,20 +1177,66 @@ void Game::interact() {
     if (r.portal && len(pl.pos - Vec(RW * TS / 2.f, RH * TS / 2.f)) < 20) {
         ++stage;
         genStage(); enterRoom(0, -1);
-        setBanner("Этап " + std::to_string(stage) + "/5");
+        stageBanner();
         return;
     }
-    for (auto& c : r.chests) {
-        if (c.open || len(pl.pos - c.pos) > 20) continue;
+    Chest* cp = const_cast<Chest*>(standNear());
+    if (!cp) return;
+    Chest& c = *cp;
+    if (c.kind == 0 && !c.open) {  // первое E — открыть и показать, что внутри
         c.open = true;
-        auto pool = weaponPool(pl.cls);
-        Weapon w = pool[ri(0, (int)pool.size() - 1)];
-        for (int i = 0; i < 6 && w.name == pl.w.name; ++i) w = pool[ri(0, (int)pool.size() - 1)];
-        w.dmg = std::round(w.dmg * rf(0.95f, 1.2f));
-        pl.w = w;
-        addText(c.pos + Vec(0, -14), "Получено: " + w.name, Col(255, 230, 120), 20);
+        addText(c.pos + Vec(0, -16), "Внутри: " + c.w.name, tierColor(c.w.tier), 20);
         addBoom(c.pos, 18, 0.4f, Col(255, 230, 120));
         return;
+    }
+    if (c.kind == 2) {  // зелье
+        if (pl.hp >= pl.maxHp) { addText(pl.pos + Vec(0, -16), "Здоровье уже полное", Col(200, 200, 220), 18); return; }
+        if (gold < c.price) { addText(pl.pos + Vec(0, -16), "Не хватает монет (нужно " + std::to_string(c.price) + ")", Col(255, 110, 110), 18); return; }
+        gold -= c.price; c.sold = true;
+        pl.hp = std::min(pl.maxHp, pl.hp + c.heal);
+        addText(pl.pos + Vec(0, -16), "+" + f0(c.heal) + " HP", Col(110, 255, 140), 20);
+        return;
+    }
+    if (c.price > 0) {  // покупка оружия
+        if (gold < c.price) { addText(pl.pos + Vec(0, -16), "Не хватает монет (нужно " + std::to_string(c.price) + ")", Col(255, 110, 110), 18); return; }
+        gold -= c.price; c.price = 0;
+    }
+    std::swap(pl.w, c.w);  // обмен: прежнее оружие остаётся на месте и его можно забрать обратно
+    addText(pl.pos + Vec(0, -16), "Взято: " + pl.w.name, tierColor(pl.w.tier), 20);
+}
+
+const Chest* Game::standNear() const {
+    const Chest* best = nullptr; float bd = 24.f;
+    for (auto& c : rooms[cur].chests) {
+        if (c.sold) continue;
+        float d = len(pl.pos - c.pos);
+        if (d < bd) { bd = d; best = &c; }
+    }
+    return best;
+}
+
+void Game::stageBanner() {
+    std::string t = "Этап " + std::to_string(stage) + "/5";
+    if (stage % SHOP_EVERY == 0) t += " — здесь есть магазин!";
+    setBanner(t);
+}
+
+void Game::buildShop(Room& r) {
+    const float cx = RW * TS / 2.f, y = RH * TS / 2.f + 8.f;
+    auto pool = weaponPool(pl.cls);
+    std::shuffle(pool.begin(), pool.end(), g_rng);
+    std::vector<Weapon> pick(pool.begin(), pool.begin() + 3);
+    bool good = false;
+    for (auto& w : pick) if (w.tier >= 2) good = true;
+    if (!good) for (size_t i = 3; i < pool.size(); ++i) if (pool[i].tier >= 2) { pick[0] = pool[i]; break; }
+    Chest p1; p1.kind = 2; p1.pos = Vec(cx - 96, y); p1.heal = 30; p1.price = 10;
+    Chest p2; p2.kind = 2; p2.pos = Vec(cx - 48, y); p2.heal = 75; p2.price = 22;
+    r.chests.push_back(p1); r.chests.push_back(p2);
+    for (int i = 0; i < 3; ++i) {
+        Chest c; c.kind = 1; c.pos = Vec(cx + i * 48.f, y);
+        c.w = pick[i]; c.w.dmg = std::round(c.w.dmg * rf(0.95f, 1.15f));
+        c.price = tierPrice(c.w.tier);
+        r.chests.push_back(c);
     }
 }
 
@@ -1170,6 +1288,17 @@ void Game::update(float dt) {
     ft.erase(std::remove_if(ft.begin(), ft.end(), [](const FText& f) { return f.t <= 0; }), ft.end());
 
     checkRoom();
+    for (auto& c : coinsV) {  // монеты притягиваются к игроку
+        c.t += dt;
+        Vec d = pl.pos - c.pos;
+        if (rooms[cur].cleared || len(d) < 55.f) c.pos += norm(d) * 150.f * dt;
+    }
+    for (size_t i = 0; i < coinsV.size();) {
+        if (len(pl.pos - coinsV[i].pos) < 8.f) {
+            ++gold; addText(pl.pos + Vec(rf(-6, 6), -14), "+1", Col(255, 220, 70), 14);
+            coinsV.erase(coinsV.begin() + i);
+        } else ++i;
+    }
 
     Room& r = rooms[cur];
     for (auto& p : r.pickups)
@@ -1297,7 +1426,21 @@ void Game::renderWorld() {
             else if (t == 3) tileSpr(r.closed ? A->doorC : A->doorO, x, y);
             else { tileSpr(A->floor[(x + y) & 1], x, y); if (t == 2) tileSpr(A->obst, x, y); }
         }
-    for (auto& c : r.chests) spr(c.open ? A->chestO : A->chestC, c.pos);
+    if (r.type == 3) spr(A->merchant, Vec(RW * TS / 2.f, 3.5f * TS), 1.5f);  // торговец
+    for (auto& c : r.chests) {
+        if (c.kind == 0) { spr(c.open ? A->chestO : A->chestC, c.pos); continue; }
+        rect(c.pos.x - 9, c.pos.y + 6, 18, 5, Col(90, 82, 110), Col(20, 16, 28), 1);  // постамент
+        if (c.sold) continue;
+        if (c.kind == 2) { spr(A->potion[c.heal > 50 ? 1 : 0], c.pos + Vec(0, -2), c.heal > 50 ? 1.3f : 1.f); continue; }
+        sf::CircleShape g(9, 12); g.setOrigin(9, 9); g.setPosition(rnd(c.pos + Vec(0, -2)));
+        g.setFillColor(alpha(tierColor(c.w.tier), 60)); win.draw(g);
+        sf::Transform tr; tr.translate(rnd(c.pos + Vec(0, -3 + std::sin(timeAcc * 3 + c.pos.x) * 1.5f))); tr.rotate(-45); tr.translate(-5, 0);
+        drawIcon(win, tr, c.w);
+    }
+    for (auto& c : coinsV) {
+        sf::CircleShape o(3.5f, 8); o.setOrigin(3.5f, 3.5f); o.setPosition(rnd(c.pos + Vec(0, std::sin(c.t * 6))));
+        o.setFillColor(Col(255, 215, 60)); o.setOutlineColor(Col(150, 100, 20)); o.setOutlineThickness(1); win.draw(o);
+    }
     for (auto& p : r.pickups) if (!p.taken) spr(A->heart, p.pos + Vec(0, std::sin(timeAcc * 4 + p.pos.x) * 1.5f));
     if (r.portal) {
         Vec c(RW * TS / 2.f, RH * TS / 2.f);
@@ -1359,8 +1502,13 @@ void Game::renderHUD() {
     // HP / броня / мана
     bar(20, 20, 280, 24, pl.hp / pl.maxHp, Col(215, 50, 65));
     text("HP " + std::to_string((int)std::ceil(pl.hp)) + " / " + std::to_string((int)pl.maxHp), 160, 21, 18, Col::White, 1);
-    bar(20, 52, 280, 14, pl.armor / 10.f, Col(110, 150, 220));
-    text("Броня " + std::to_string((int)pl.armor), 160, 48, 14, Col::White, 1);
+    bar(20, 52, 280, 14, pl.armorMax > 0 ? pl.armorCur / pl.armorMax : 0.f, Col(110, 150, 220));
+    text("Броня " + f0(std::ceil(pl.armorCur)) + " / " + f0(pl.armorMax), 160, 48, 14, Col::White, 1);
+    {  // монеты
+        sf::CircleShape cc(8, 12); cc.setOrigin(8, 8); cc.setPosition(30, 108);
+        cc.setFillColor(Col(255, 215, 60)); cc.setOutlineColor(Col(150, 100, 20)); cc.setOutlineThickness(2); win.draw(cc);
+        text(std::to_string(gold), 46, 97, 20, Col(255, 225, 110));
+    }
     if (pl.cls == Cls::Mage) {
         bar(20, 74, 280, 16, pl.mana / pl.maxMana, Col(60, 120, 255));
         text("Мана " + std::to_string((int)pl.mana), 160, 72, 14, Col::White, 1);
@@ -1385,8 +1533,10 @@ void Game::renderHUD() {
         Col c = r.visited ? (r.cleared ? Col(120, 120, 150) : Col(180, 90, 90)) : Col(50, 45, 70);
         if ((int)i == cur) c = Col(255, 255, 255);
         else if (r.type == 2 && r.visited) c = Col(255, 190, 60);
+        else if (r.type == 3 && r.visited) c = Col(255, 215, 80);
         rect(x, y, 20, 12, c, Col(15, 12, 25), 1);
         if (r.type == 2 && !r.visited) rect(x + 7, y + 3, 6, 6, Col(255, 190, 60));
+        if (r.type == 3 && !r.visited) rect(x + 7, y + 3, 6, 6, Col(255, 215, 80));
         if (r.door[1] && shown) rect(x + 20, y + 5, 6, 2, Col(150, 150, 170));
         if (r.door[2] && shown) rect(x + 9, y + 12, 2, 6, Col(150, 150, 170));
     }
@@ -1416,10 +1566,52 @@ void Game::renderHUD() {
         }
     // подсказки
     const Room& r = rooms[cur];
-    for (auto& c : r.chests)
-        if (!c.open && len(pl.pos - c.pos) < 20) { Vec s = toScreen(c.pos); text("[E] Открыть сундук", s.x, s.y - 60, 18, Col(255, 230, 120), 1); }
+    for (auto& c : r.chests)  // ценники магазина
+        if (c.kind != 0 && !c.sold) {
+            Vec s = toScreen(c.pos + Vec(0, 12));
+            if (c.price > 0) text(std::to_string(c.price), s.x, s.y, 18, gold >= c.price ? Col(255, 225, 110) : Col(255, 110, 110), 1);
+            else text("обмен", s.x, s.y, 14, Col(170, 180, 200), 1);
+        }
+    if (r.type == 3) {
+        Vec s = toScreen(Vec(RW * TS / 2.f, 3.5f * TS - 22));
+        text("Торговец", s.x, s.y, 20, Col(255, 225, 110), 1);
+        text("Подойдите к товару и нажмите E", 640, 72, 16, Col(220, 210, 150), 1);
+    }
+    if (const Chest* sc = standNear()) {
+        if (sc->kind == 0 && !sc->open) { Vec s = toScreen(sc->pos); text("[E] Открыть сундук", s.x, s.y - 60, 18, Col(255, 230, 120), 1); }
+        else drawStandPanel(*sc);
+    }
     if (r.portal && len(pl.pos - Vec(RW * TS / 2.f, RH * TS / 2.f)) < 20) text("[E] Спуститься на следующий этап", 640, 560, 22, Col(200, 160, 255), 1);
     if (bannerT > 0) text(banner, 640, 150, 40, alpha(Col(255, 235, 160), (int)(255 * std::min(1.f, bannerT))), 1);
+}
+
+void Game::drawStandPanel(const Chest& c) {
+    const float px = 400, py = 468, pw = 480, ph = 136;
+    rect(px, py, pw, ph, Col(24, 20, 40, 235), Col(220, 200, 255), 3);
+    if (c.kind == 2) {
+        text("Зелье лечения", px + pw / 2, py + 14, 24, Col(120, 255, 160), 1);
+        text("Восстанавливает " + f0(c.heal) + " HP", px + pw / 2, py + 52, 18, Col::White, 1);
+        text("Цена: " + std::to_string(c.price) + " мон.   [E] Купить", px + pw / 2, py + 88, 20,
+             gold >= c.price ? Col(255, 225, 110) : Col(255, 110, 110), 1);
+        return;
+    }
+    const Weapon& w = c.w;
+    Col tc = tierColor(w.tier);
+    sf::Transform tr; tr.translate(px + 44, py + 62); tr.rotate(-45); tr.scale(3.f, 3.f); tr.translate(-5, 0);
+    drawIcon(win, tr, w);
+    text(w.name, px + 90, py + 8, 24, tc);
+    text(tierName(w.tier), px + pw - 14, py + 14, 16, tc, 2);
+    text("Урон " + f0(w.dmg) + (w.count > 1 ? " x" + std::to_string(w.count) : "") + "   Скорость " + f1(1.f / w.interval) + "/с   ДПС " + f0(wDps(w)),
+         px + 90, py + 42, 16, Col::White);
+    text(wExtras(w), px + 90, py + 64, 15, Col(190, 200, 220));
+    int diff = (int)std::round(wDps(w) - wDps(pl.w));
+    text("ДПС " + std::string(diff >= 0 ? "+" : "") + std::to_string(diff) + " к текущему (" + pl.w.name + ")", px + 90, py + 86, 15,
+         diff >= 0 ? Col(120, 255, 150) : Col(255, 130, 130));
+    std::string act; Col ac = Col(255, 230, 120);
+    if (c.kind == 0) act = "[E] Обменять (ваше оружие останется в сундуке)";
+    else if (c.price > 0) { act = "Цена " + std::to_string(c.price) + " мон.  [E] Купить (прежнее останется здесь)"; if (gold < c.price) ac = Col(255, 110, 110); }
+    else act = "[E] Обменять обратно";
+    text(act, px + pw / 2, py + ph - 28, 16, ac, 1);
 }
 
 void Game::renderMenu() {
@@ -1435,7 +1627,7 @@ void Game::renderMenu() {
         const ClassDef& c = CLASSES[i];
         Weapon w = startWeapon(static_cast<Cls>(i));
         text(c.name, x + 180, 300, 30, Col::White, 1);
-        text("HP: " + std::to_string((int)c.hp) + "   Броня: " + std::to_string((int)c.armor), x + 180, 344, 18, Col(230, 200, 200), 1);
+        text("HP: " + std::to_string((int)c.hp) + "   Броня: " + std::to_string((int)c.armor) + " (щит " + std::to_string((int)c.armor * 10) + ")", x + 180, 344, 18, Col(230, 200, 200), 1);
         text(std::string("Скорость: ") + c.speedTxt, x + 180, 370, 18, Col(200, 230, 200), 1);
         if (i == 1) text("Мана: 100 (+10/с)", x + 180, 396, 18, Col(130, 170, 255), 1);
         text("Оружие: " + w.name, x + 180, 428, 18, Col(255, 230, 150), 1);
