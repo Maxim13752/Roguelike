@@ -1,0 +1,52 @@
+name: build
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-sfml
+      - name: Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build
+      - name: Package (exe + нужные DLL)
+        run: |
+          mkdir dist
+          cp build/pixel_rogue.exe dist/
+          ldd build/pixel_rogue.exe | grep -i ucrt64 | awk '{print $3}' | xargs -I{} cp {} dist/
+          cp README.md dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PixelRogue-windows
+          path: dist
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install deps
+        run: sudo apt-get update && sudo apt-get install -y cmake libsfml-dev
+      - name: Build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PixelRogue-linux
+          path: build/pixel_rogue
