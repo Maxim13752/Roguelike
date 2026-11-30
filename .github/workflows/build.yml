@@ -9,16 +9,33 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Configure (SFML 2.6.1 собирается из исходников)
-        run: cmake -S . -B build -DPIXEL_FETCH_SFML=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+
+      - name: Download SFML 2.6.1 (prebuilt, VS2022)
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://www.sfml-dev.org/files/SFML-2.6.1-windows-vc17-64-bit.zip" -OutFile sfml.zip
+          Expand-Archive sfml.zip -DestinationPath sfml
+          Get-ChildItem sfml
+
+      - name: Configure
+        shell: pwsh
+        run: |
+          $dir = (Resolve-Path "sfml/SFML-2.6.1/lib/cmake/SFML").Path -replace '\\','/'
+          cmake -S . -B build "-DSFML_DIR=$dir"
+
       - name: Build
         run: cmake --build build --config Release
-      - name: Package
+
+      - name: Package (exe + DLL SFML)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path dist | Out-Null
           Copy-Item build/Release/pixel_rogue.exe dist/
+          Copy-Item sfml/SFML-2.6.1/bin/sfml-graphics-2.dll dist/
+          Copy-Item sfml/SFML-2.6.1/bin/sfml-window-2.dll dist/
+          Copy-Item sfml/SFML-2.6.1/bin/sfml-system-2.dll dist/
           Copy-Item README.md dist/
+
       - uses: actions/upload-artifact@v4
         with:
           name: PixelRogue-windows
@@ -29,10 +46,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install deps
-        run: sudo apt-get update && sudo apt-get install -y cmake libsfml-dev
-      - name: Build
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          sudo apt-get update
+          sudo apt-get install -y cmake libx11-dev libxrandr-dev libxcursor-dev libudev-dev libfreetype-dev libgl1-mesa-dev
+      - name: Build (SFML 2.6.1 из исходников)
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPIXEL_FETCH_SFML=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5
           cmake --build build -j
       - uses: actions/upload-artifact@v4
         with:
