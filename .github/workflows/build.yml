@@ -7,30 +7,18 @@ on:
 jobs:
   windows:
     runs-on: windows-latest
-    defaults:
-      run:
-        shell: msys2 {0}
     steps:
       - uses: actions/checkout@v4
-      - uses: msys2/setup-msys2@v2
-        with:
-          msystem: UCRT64
-          update: true
-          install: >-
-            mingw-w64-ucrt-x86_64-gcc
-            mingw-w64-ucrt-x86_64-cmake
-            mingw-w64-ucrt-x86_64-ninja
-            mingw-w64-ucrt-x86_64-sfml
+      - name: Configure (SFML 2.6.1 собирается из исходников)
+        run: cmake -S . -B build -DPIXEL_FETCH_SFML=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5
       - name: Build
+        run: cmake --build build --config Release
+      - name: Package
+        shell: pwsh
         run: |
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build build
-      - name: Package (exe + нужные DLL)
-        run: |
-          mkdir dist
-          cp build/pixel_rogue.exe dist/
-          ldd build/pixel_rogue.exe | grep -i ucrt64 | awk '{print $3}' | xargs -I{} cp {} dist/
-          cp README.md dist/
+          New-Item -ItemType Directory -Path dist | Out-Null
+          Copy-Item build/Release/pixel_rogue.exe dist/
+          Copy-Item README.md dist/
       - uses: actions/upload-artifact@v4
         with:
           name: PixelRogue-windows

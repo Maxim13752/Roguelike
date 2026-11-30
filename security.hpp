@@ -5,6 +5,7 @@
 //  * SlidingWindowLimiter по ключу (IP) для серверной стороны -> HTTP 429
 //  * подпись файла сохранения (anti-tampering)
 #pragma once
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
