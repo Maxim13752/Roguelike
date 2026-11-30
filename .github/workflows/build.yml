@@ -13,7 +13,24 @@ jobs:
       - name: Download SFML 2.6.1 (prebuilt, VS2022)
         shell: pwsh
         run: |
-          Invoke-WebRequest -Uri "https://www.sfml-dev.org/files/SFML-2.6.1-windows-vc17-64-bit.zip" -OutFile sfml.zip
+          $urls = @(
+            "https://github.com/SFML/SFML/releases/download/2.6.1/SFML-2.6.1-windows-vc17-64-bit.zip",
+            "https://www.sfml-dev.org/files/SFML-2.6.1-windows-vc17-64-bit.zip"
+          )
+          $ok = $false
+          foreach ($u in $urls) {
+            for ($i = 1; $i -le 3 -and -not $ok; $i++) {
+              try {
+                Invoke-WebRequest -Uri $u -OutFile sfml.zip -TimeoutSec 90
+                $ok = $true
+              } catch {
+                Write-Host "Attempt $i failed for ${u}: $($_.Exception.Message)"
+                Start-Sleep -Seconds 5
+              }
+            }
+            if ($ok) { break }
+          }
+          if (-not $ok) { throw "Could not download SFML" }
           Expand-Archive sfml.zip -DestinationPath sfml
           Get-ChildItem sfml
 
