@@ -1581,3 +1581,406 @@ void Game::explode(const Proj& p) {
     }
     pr.erase(std::remove_if(pr.begin(), pr.end(), [](const Proj& p) { return p.dead; }), pr.end());
 }
+
+
+
+
+
+// ------------------------------- комнаты / мир -----------------------------
+void Game::checkRoom() {
+    Room& r = rooms[cur];
+    if (!r.closed || victoryT >= 0 || !en.empty()) return;
+    if (r.wave2 > 0) { spawnWave(r.wave2); r.wave2 = 0; setBanner("Вторая волна!"); return; }
+    r.closed = false; r.cleared = true;
+    setBanner("Комната зачищена!");
+    if (ri(0, 99) < 45) { Pickup p; p.pos = lastKill; if (boxBlocked(p.pos.x, p.pos.y, 4)) p.pos = Vec(RW * TS / 2.f, RH * TS / 2.f + 20); r.pickups.push_back(p); }
+    if (r.type == 2 && stage < STAGES) r.portal = true;
+}
+
+void Game::interact() {
+    Room& r = rooms[cur];
+    if (r.portal && len(pl.pos - Vec(RW * TS / 2.f, RH * TS / 2.f)) < 20) {
+        ++stage;
+        genStage(); enterRoom(0, -1);
+        setBanner("Этап " + std::to_string(stage) + "/5");
+        return;
+    }
+    for (auto& c : r.chests) {
+        if (c.open || len(pl.pos - c.pos) > 20) continue;
+        c.open = true;
+        auto pool = weaponPool(pl.cls);
+        Weapon w = pool[ri(0, (int)pool.size() - 1)];
+        for (int i = 0; i < 6 && w.name == pl.w.name; ++i) w = pool[ri(0, (int)pool.size() - 1)];
+        w.dmg = std::round(w.dmg * rf(0.95f, 1.2f));
+        pl.w = w;
+        addText(c.pos + Vec(0, -14), "Получено: " + w.name, Col(255, 230, 120), 20);
+        addBoom(c.pos, 18, 0.4f, Col(255, 230, 120));
+        return;
+    }
+}
+
+void Game::updateCamera(float dt) {
+    Vec t = pl.pos;
+    t.x = std::max(VW / 2, std::min(RW * TS - VW / 2, t.x));
+    t.y = std::max(VH / 2, std::min(RH * TS - VH / 2, t.y));
+    camC += (t - camC) * std::min(1.f, dt * 10.f);
+    Vec c = camC;
+    if (shake > 0) { c.x += rf(-2, 2); c.y += rf(-2, 2); }
+    camSnap = rnd(c);  // pixel snap камеры
+    worldView.setCenter(camSnap);
+    worldView.setSize(VW, VH);
+}
+
+void Game::update(float dt) {
+    shake = std::max(0.f, shake - dt);
+    bannerT -= dt;
+    if (victoryT >= 0) {
+        victoryT -= dt;
+        if (victoryT < 0) {
+            save.skin[selCls] = true; save.store();  // эксклюзивный скин -> save.json
+            scene = Scene::Victory;
+            return;
+        }
+    }
+    updatePlayer(dt);
+    for (size_t i = 0; i < en.size(); ++i) updateEnemy(en[i], dt);
+    for (auto& e : spawnQ) en.push_back(e);
+    spawnQ.clear();
+    // мягкое расталкивание врагов
+    for (size_t i = 0; i < en.size(); ++i)
+        for (size_t j = i + 1; j < en.size(); ++j) {
+            Vec d = en[j].pos - en[i].pos; float l = len(d), m = en[i].r + en[j].r;
+            if (l < m && l > 0.01f && en[i].type != EType::Boss && en[j].type != EType::Boss) {
+                Vec push = norm(d) * ((m - l) * 0.5f);
+                moveCol(en[j].pos, push, en[j].r * 0.8f); moveCol(en[i].pos, push * -1.f, en[i].r * 0.8f);
+            }
+        }
+    updateProjs(dt);
+    en.erase(std::remove_if(en.begin(), en.end(), [](const Enemy& e) { return !e.alive; }), en.end());
+    for (auto& s : sl) s.t -= dt;
+    for (auto& b : bo) b.t -= dt;
+    for (auto& t : te) t.t -= dt;
+    for (auto& f : ft) { f.t -= dt; f.pos.y -= 14.f * dt; }
+    sl.erase(std::remove_if(sl.begin(), sl.end(), [](const Slash& s) { return s.t <= 0; }), sl.end());
+    bo.erase(std::remove_if(bo.begin(), bo.end(), [](const Boom& b) { return b.t <= 0; }), bo.end());
+    te.erase(std::remove_if(te.begin(), te.end(), [](const Tele& t) { return t.t <= 0; }), te.end());
+    ft.erase(std::remove_if(ft.begin(), ft.end(), [](const FText& f) { return f.t <= 0; }), ft.end());
+
+    checkRoom();
+
+    Room& r = rooms[cur];
+    for (auto& p : r.pickups)
+        if (!p.taken && len(pl.pos - p.pos) < 10 && pl.hp < pl.maxHp) {
+            p.taken = true; pl.hp = std::min(pl.maxHp, pl.hp + p.heal);
+[30.11.2026 13:05] Maxim: addText(pl.pos + Vec(0, -14), "+" + std::to_string((int)p.heal) + " HP", Col(110, 255, 140), 20);
+        }
+    // переход через открытые двери
+    if (!r.closed && victoryT < 0) {
+        int tx = (int)(pl.pos.x / TS), ty = (int)(pl.pos.y / TS);
+        if (tx >= 0 && ty >= 0 && tx < RW && ty < RH && r.tiles[ty][tx] == 3) {
+            int d = ty == 0 ? 0 : (ty == RH - 1 ? 2 : (tx == 0 ? 3 : 1));
+            for (size_t i = 0; i < rooms.size(); ++i)
+                if (rooms[i].gx == r.gx + DX[d] && rooms[i].gy == r.gy + DY[d]) { enterRoom((int)i, d); break; }
+        }
+    }
+    updateCamera(dt);
+}
+
+// =============================================================================
+//                                ОТРИСОВКА
+// =============================================================================
+void Game::spr(const sf::Texture& t, Vec p, float scale, bool flip, Col c) {
+    Vec s((float)t.getSize().x, (float)t.getSize().y);
+    sp.setTexture(t, true);
+    sp.setOrigin(s.x / 2, s.y / 2);
+    sp.setPosition(rnd(p));
+    sp.setScale(flip ? -scale : scale, scale);
+    sp.setColor(c);
+    win.draw(sp);
+}
+void Game::tileSpr(const sf::Texture& t, int x, int y) {
+    sp.setTexture(t, true); sp.setOrigin(0, 0); sp.setPosition((float)x * TS, (float)y * TS);
+    sp.setScale(1, 1); sp.setColor(Col::White); win.draw(sp);
+}
+void Game::text(const std::string& s, float x, float y, unsigned size, Col c, int align) {
+    txt.setString(sf::String::fromUtf8(s.begin(), s.end()));
+    txt.setCharacterSize(size); txt.setFillColor(c);
+    txt.setOutlineColor(Col(10, 8, 16)); txt.setOutlineThickness(2);
+    sf::FloatRect b = txt.getLocalBounds();
+    float ox = align == 1 ? b.left + b.width / 2 : (align == 2 ? b.left + b.width : 0);
+    txt.setOrigin(ox, 0);
+    txt.setPosition(std::round(x), std::round(y));
+    win.draw(txt);
+}
+void Game::rect(float x, float y, float w, float h, Col fill, Col outline, float th) {
+    sf::RectangleShape r(Vec(w, h)); r.setPosition(x, y); r.setFillColor(fill);
+    if (th > 0) { r.setOutlineColor(outline); r.setOutlineThickness(th); }
+    win.draw(r);
+}
+void Game::bar(float x, float y, float w, float h, float frac, Col fill) {
+    rect(x, y, w, h, Col(25, 20, 35), Col(200, 195, 215), 2);
+    rect(x, y, w * std::max(0.f, std::min(1.f, frac)), h, fill);
+}
+void Game::button(const Btn& b) {
+    sf::Vector2i m = sf::Mouse::getPosition(win);
+    bool h = hit(b, m);
+    rect(b.x, b.y, b.w, b.h, h ? Col(90, 70, 140) : Col(55, 45, 90), Col(220, 200, 255), 3);
+    text(b.label, b.x + b.w / 2, b.y + b.h / 2 - 13, 22, Col::White, 1);
+}
+
+void Game::drawPlayer() {
+    bool flip = std::cos(pl.aimAng) < 0;
+    Col c = Col::White;
+    if (pl.hitFlash > 0) c = Col(255, 140, 140);
+    if (pl.dashing) c.a = 120;
+    sf::CircleShape sh(6, 12); sh.setScale(1, 0.4f); sh.setOrigin(6, 6); sh.setPosition(rnd(pl.pos + Vec(0, 8)));
+    sh.setFillColor(Col(0, 0, 0, 90)); win.draw(sh);
+    if (pl.cls == Cls::Knight && pl.skillT > 0) {  // аура щита
+        sf::CircleShape a(15 + std::sin(timeAcc * 12) * 1.f, 16);
+        a.setOrigin(a.getRadius(), a.getRadius()); a.setPosition(rnd(pl.pos));
+        a.setFillColor(Col(120, 200, 255, 50)); a.setOutlineColor(Col(150, 220, 255, 200)); a.setOutlineThickness(1.5f);
+        win.draw(a);
+    }
+    spr(A->cls[(int)pl.cls][pl.skinned ? 1 : 0], pl.pos, 1, flip, c);
+    float off = 0;
+    if (pl.swingT > 0 && pl.w.kind == WKind::Melee)
+        off = ((1.f - pl.swingT / pl.swingDur) - 0.5f) * (pl.w.arc * PI / 180.f) * pl.swingDir;
+    sf::Transform tr;
+    tr.translate(rnd(pl.pos + Vec(0, 2))); tr.rotate(deg(pl.aimAng + off)); tr.translate(5, 0);
+    drawIcon(win, tr, pl.w);
+}
+
+void Game::drawEnemy(const Enemy& e) {
+    const sf::Texture* t = &A->melee; float sc = 1;
+    if (e.type == EType::Ranged) t = &A->ranged;
+[30.11.2026 13:05] Maxim: else if (e.type == EType::Shield) t = &A->shield;
+    else if (e.type == EType::Boss) {
+        t = &A->boss[(int)e.boss];
+        sc = (e.boss == BossId::Brute || e.boss == BossId::Core) ? 3.f : 2.f;
+    }
+    Col c = Col::White;
+    if (e.slowT > 0) c = Col(150, 200, 255);
+    if (e.burnT > 0 && (int)(timeAcc * 10) % 2) c = Col(255, 190, 120);
+    if (e.flash > 0) c = Col(255, 120, 120);
+    if (e.spawnT > 0) c.a = static_cast<sf::Uint8>(90 + 60 * std::sin(timeAcc * 30));
+    if (e.type == EType::Boss && e.boss == BossId::Ghost) c.a = static_cast<sf::Uint8>(std::min(255.f, e.alphaV * 255.f));
+    if (e.type == EType::Boss && e.boss == BossId::Abyss && e.state == 3) c = Col(255, 255, 120);  // оглушён
+    sf::CircleShape sh(e.r, 12); sh.setScale(1, 0.4f); sh.setOrigin(e.r, e.r);
+    sh.setPosition(rnd(e.pos + Vec(0, e.r + 2))); sh.setFillColor(Col(0, 0, 0, 90)); win.draw(sh);
+    if (e.type == EType::Boss && e.boss == BossId::Core) {
+        sf::CircleShape a(26 + std::sin(timeAcc * 4) * 2, 20); a.setOrigin(a.getRadius(), a.getRadius());
+        a.setPosition(rnd(e.pos)); a.setFillColor(Col(80, 240, 255, 35)); win.draw(a);
+    }
+    if (e.type == EType::Boss && e.invT > 0) c = Col(255, 255, 255, 140);
+    spr(*t, e.pos + (e.type == EType::Boss ? Vec(0, -4) : Vec(0, 0)), sc, pl.pos.x < e.pos.x, c);
+    if (e.type == EType::Shield) {  // щит
+        Vec p = e.pos + dirA(e.facing) * 10.f;
+        sf::RectangleShape s(Vec(3, 16)); s.setOrigin(1.5f, 8); s.setPosition(rnd(p)); s.setRotation(deg(e.facing));
+        s.setFillColor(Col(170, 185, 205)); s.setOutlineColor(Col(230, 240, 255)); s.setOutlineThickness(1); win.draw(s);
+    }
+    if (e.type != EType::Boss && e.hp < e.maxHp && e.spawnT <= 0) {
+        rect(std::round(e.pos.x - 7), std::round(e.pos.y - e.r - 7), 14, 2, Col(40, 20, 30));
+        rect(std::round(e.pos.x - 7), std::round(e.pos.y - e.r - 7), 14 * e.hp / e.maxHp, 2, Col(230, 60, 70));
+    }
+}
+
+void Game::renderWorld() {
+    win.setView(worldView);
+    const Room& r = rooms[cur];
+    for (int y = 0; y < RH; ++y)
+        for (int x = 0; x < RW; ++x) {
+            int t = r.tiles[y][x];
+            if (t == 1) tileSpr(A->wall, x, y);
+            else if (t == 3) tileSpr(r.closed ? A->doorC : A->doorO, x, y);
+            else { tileSpr(A->floor[(x + y) & 1], x, y); if (t == 2) tileSpr(A->obst, x, y); }
+        }
+    for (auto& c : r.chests) spr(c.open ? A->chestO : A->chestC, c.pos);
+    for (auto& p : r.pickups) if (!p.taken) spr(A->heart, p.pos + Vec(0, std::sin(timeAcc * 4 + p.pos.x) * 1.5f));
+    if (r.portal) {
+        Vec c(RW * TS / 2.f, RH * TS / 2.f);
+        for (int i = 0; i < 4; ++i) {
+            sf::CircleShape o(16.f - i * 3.5f, 6 + i); o.setOrigin(o.getRadius(), o.getRadius()); o.setPosition(c);
+            o.setRotation(timeAcc * (40 + i * 30) * (i % 2 ? -1 : 1));
+            o.setFillColor(Col(110 + i * 25, 60, 230, 120)); win.draw(o);
+        }
+    }
+    for (auto& t : te) {  // телеграфы атак боссов
+        float k = 1.f - t.t / t.maxT;
+        if (t.line) {
+            sf::RectangleShape l(Vec(t.length, 16)); l.setOrigin(0, 8); l.setPosition(rnd(t.pos)); l.setRotation(deg(t.ang));
+            l.setFillColor(Col(255, 60, 60, (sf::Uint8)(40 + 80 * k))); win.draw(l);
+        } else {
+            sf::CircleShape c(t.r, 24); c.setOrigin(t.r, t.r); c.setPosition(rnd(t.pos));
+            c.setFillColor(Col(255, 60, 60, (sf::Uint8)(30 + 70 * k))); c.setOutlineColor(Col(255, 120, 120, 200)); c.setOutlineThickness(1);
+            win.draw(c);
+        }
+    }
+    // сортировка по Y: игрок + враги
+    std::vector<std::pair<float, int>> order;
+    order.push_back({pl.pos.y, -1});
+    for (size_t i = 0; i < en.size(); ++i) order.push_back({en[i].pos.y, (int)i});
+    std::sort(order.begin(), order.end());
+    for (auto& o : order) { if (o.second < 0) drawPlayer(); else drawEnemy(en[o.second]); }
+[30.11.2026 13:05] Maxim: for (auto& p : pr) {
+        sf::CircleShape c(p.r, 8); c.setOrigin(p.r, p.r); c.setPosition(rnd(p.pos)); c.setFillColor(p.col);
+        c.setOutlineColor(Col(255, 255, 255, 160)); c.setOutlineThickness(1); win.draw(c);
+    }
+    for (auto& s : sl) {  // дуги ударов
+        float k = s.t / s.maxT;
+        sf::VertexArray va(sf::TriangleStrip);
+        Col c = alpha(s.col, (int)(200 * k));
+        for (int i = 0; i <= 12; ++i) {
+            float a = s.ang - s.arc / 2 + s.arc * i / 12.f;
+            va.append(sf::Vertex(rnd(s.pos + dirA(a) * s.reach * 0.55f), alpha(c, 0)));
+            va.append(sf::Vertex(rnd(s.pos + dirA(a) * s.reach), c));
+        }
+        win.draw(va);
+    }
+    for (auto& b : bo) {
+        float k = 1.f - b.t / b.maxT;
+        float rr = b.r * (0.3f + 0.7f * k);
+        sf::CircleShape c(rr, 20); c.setOrigin(rr, rr); c.setPosition(rnd(b.pos));
+        c.setFillColor(alpha(b.col, (int)(70 * (1 - k)))); c.setOutlineColor(alpha(b.col, (int)(230 * (1 - k)))); c.setOutlineThickness(1.5f);
+        win.draw(c);
+    }
+}
+
+void Game::renderHUD() {
+    win.setView(win.getDefaultView());
+    // всплывающие тексты
+    for (auto& f : ft) { Vec s = toScreen(f.pos); text(f.s, s.x, s.y, f.size, alpha(f.c, (int)(255 * std::min(1.f, f.t * 2))), 1); }
+    // HP / броня / мана
+    bar(20, 20, 280, 24, pl.hp / pl.maxHp, Col(215, 50, 65));
+    text("HP " + std::to_string((int)std::ceil(pl.hp)) + " / " + std::to_string((int)pl.maxHp), 160, 21, 18, Col::White, 1);
+    bar(20, 52, 280, 14, pl.armor / 10.f, Col(110, 150, 220));
+    text("Броня " + std::to_string((int)pl.armor), 160, 48, 14, Col::White, 1);
+    if (pl.cls == Cls::Mage) {
+        bar(20, 74, 280, 16, pl.mana / pl.maxMana, Col(60, 120, 255));
+        text("Мана " + std::to_string((int)pl.mana), 160, 72, 14, Col::White, 1);
+    }
+    // этап / комнаты
+    int cl = 0; for (auto& r : rooms) if (r.cleared) ++cl;
+    text("Этап " + std::to_string(stage) + "/5", 640, 14, 28, Col(255, 225, 130), 1);
+    text("Комнаты: " + std::to_string(cl) + "/" + std::to_string(rooms.size()), 640, 48, 16, Col(200, 200, 220), 1);
+    // миникарта
+    int minX = 99, minY = 99;
+    for (auto& r : rooms) { minX = std::min(minX, r.gx); minY = std::min(minY, r.gy); }
+    float mx = 1240, my = 20;
+    int maxX = -99; for (auto& r : rooms) maxX = std::max(maxX, r.gx);
+    float ox = mx - (maxX - minX + 1) * 26.f;
+    for (size_t i = 0; i < rooms.size(); ++i) {
+        const Room& r = rooms[i];
+        bool shown = r.visited;
+        for (int d = 0; d < 4 && !shown; ++d)
+            if (r.door[d]) for (auto& o : rooms) if (o.visited && o.gx == r.gx + DX[d] && o.gy == r.gy + DY[d]) shown = true;
+        if (!shown) continue;
+        float x = ox + (r.gx - minX) * 26.f, y = my + (r.gy - minY) * 18.f;
+        Col c = r.visited ? (r.cleared ? Col(120, 120, 150) : Col(180, 90, 90)) : Col(50, 45, 70);
+        if ((int)i == cur) c = Col(255, 255, 255);
+        else if (r.type == 2 && r.visited) c = Col(255, 190, 60);
+        rect(x, y, 20, 12, c, Col(15, 12, 25), 1);
+        if (r.type == 2 && !r.visited) rect(x + 7, y + 3, 6, 6, Col(255, 190, 60));
+        if (r.door[1] && shown) rect(x + 20, y + 5, 6, 2, Col(150, 150, 170));
+        if (r.door[2] && shown) rect(x + 9, y + 12, 2, 6, Col(150, 150, 170));
+    }
+    // навык
+    float cdFrac = pl.skillCd / CLASSES[(int)pl.cls].cd;
+    rect(20, 616, 76, 76, Col(30, 25, 45), Col(200, 195, 215), 3);
+    Col sc = pl.cls == Cls::Knight ? Col(120, 190, 255) : (pl.cls == Cls::Mage ? Col(255, 140, 50) : Col(170, 120, 255));
+    sf::CircleShape ic(22, 20); ic.setOrigin(22, 22); ic.setPosition(58, 654); ic.setFillColor(sc); win.draw(ic);
+    if (cdFrac > 0) {
+        rect(20, 616, 76, 76 * cdFrac, Col(0, 0, 0, 170));
+        text(std::to_string((int)std::ceil(pl.skillCd)), 58, 636, 28, Col::White, 1);
+[30.11.2026 13:05] Maxim: }
+    if (pl.cls == Cls::Knight && pl.skillT > 0) text(std::to_string((int)std::ceil(pl.skillT)) + "с", 58, 622, 16, Col(150, 230, 255), 1);
+    text(CLASSES[(int)pl.cls].skill, 106, 640, 18, Col::White);
+    text("[ПРОБЕЛ / ПКМ]", 106, 664, 14, Col(180, 180, 200));
+    // оружие
+    rect(1184, 616, 76, 76, Col(30, 25, 45), Col(200, 195, 215), 3);
+    sf::Transform tr; tr.translate(1222, 654); tr.rotate(-45); tr.scale(3.f, 3.f); tr.translate(-5, 0);
+    drawIcon(win, tr, pl.w);
+    text(pl.w.name, 1170, 636, 18, Col::White, 2);
+    text("Урон " + std::to_string((int)pl.w.dmg), 1170, 662, 14, Col(180, 180, 200), 2);
+    // босс
+    for (auto& e : en)
+        if (e.type == EType::Boss && e.alive) {
+            text(e.name, 640, 76, 20, Col(255, 120, 120), 1);
+            bar(340, 102, 600, 16, e.hp / e.maxHp, Col(200, 40, 60));
+        }
+    // подсказки
+    const Room& r = rooms[cur];
+    for (auto& c : r.chests)
+        if (!c.open && len(pl.pos - c.pos) < 20) { Vec s = toScreen(c.pos); text("[E] Открыть сундук", s.x, s.y - 60, 18, Col(255, 230, 120), 1); }
+    if (r.portal && len(pl.pos - Vec(RW * TS / 2.f, RH * TS / 2.f)) < 20) text("[E] Спуститься на следующий этап", 640, 560, 22, Col(200, 160, 255), 1);
+    if (bannerT > 0) text(banner, 640, 150, 40, alpha(Col(255, 235, 160), (int)(255 * std::min(1.f, bannerT))), 1);
+}
+
+void Game::renderMenu() {
+    win.setView(win.getDefaultView());
+    win.clear(Col(18, 14, 28));
+    text("ПОДЗЕМЕЛЬЕ ПИКСЕЛЕЙ", 640, 28, 46, Col(245, 215, 120), 1);
+    text("Выберите персонажа  (← → / клик)", 640, 92, 20, Col(190, 190, 215), 1);
+    for (int i = 0; i < 3; ++i) {
+        float x = 70.f + i * 390;
+        bool sel = i == selCls;
+        rect(x, 140, 360, 420, sel ? Col(50, 40, 85) : Col(30, 25, 48), sel ? Col(255, 220, 120) : Col(90, 80, 120), sel ? 4 : 2);
+        spr(A->cls[i][skinFor(i) ? 1 : 0], Vec(x + 180, 230), 8);
+        const ClassDef& c = CLASSES[i];
+        Weapon w = startWeapon(static_cast<Cls>(i));
+        text(c.name, x + 180, 300, 30, Col::White, 1);
+        text("HP: " + std::to_string((int)c.hp) + "   Броня: " + std::to_string((int)c.armor), x + 180, 344, 18, Col(230, 200, 200), 1);
+        text(std::string("Скорость: ") + c.speedTxt, x + 180, 370, 18, Col(200, 230, 200), 1);
+        if (i == 1) text("Мана: 100 (+10/с)", x + 180, 396, 18, Col(130, 170, 255), 1);
+        text("Оружие: " + w.name, x + 180, 428, 18, Col(255, 230, 150), 1);
+        text(std::string("Навык: ") + c.skill, x + 180, 462, 18, Col(180, 210, 255), 1);
+        text(c.skillDesc, x + 180, 488, 14, Col(190, 190, 210), 1);
+        text("Перезарядка: " + std::to_string((int)c.cd) + " с", x + 180, 512, 14, Col(190, 190, 210), 1);
+    }
+    btnSkin.label = save.skin[selCls]
+        ? (useSkin ? std::string("Скин: ") + CLASSES[selCls].skinName : std::string("Скин: Стандартный"))
+        : "Скин закрыт";
+    button(btnSkin);
+    button(btnStart);
+    if (!save.skin[selCls]) text("Победите босса за этого героя, чтобы открыть скин", 640, 656, 16, Col(160, 160, 190), 1);
+    else text("S — сменить скин      Enter — начать      Esc — выход", 640, 656, 16, Col(160, 160, 190), 1);
+}
+
+void Game::renderOverlay() {
+    win.setView(win.getDefaultView());
+    if (scene == Scene::Paused) {
+        rect(0, 0, 1280, 720, Col(0, 0, 0, 150));
+        text("ПАУЗА", 640, 240, 52, Col::White, 1);
+        button(btnResume); button(btnQuit);
+    } else if (scene == Scene::Victory) {
+        rect(0, 0, 1280, 720, Col(0, 0, 0, 190));
+        rect(240, 140, 800, 440, Col(32, 26, 52), Col(255, 220, 120), 4);
+        text("ПОБЕДА!", 640, 170, 56, Col(255, 225, 120), 1);
+        text("Вы успешно закончили первое подземелье.", 640, 262, 28, Col::White, 1);
+        text("Игра находится в разработке...", 640, 304, 28, Col::White, 1);
+        text(std::string("Открыт эксклюзивный скин: ") + CLASSES[selCls].skinName, 640, 380, 22, Col(150, 230, 255), 1);
+[30.11.2026 13:05] Maxim: spr(A->cls[selCls][1], Vec(640, 450), 5);
+        button(btnMenu);
+    } else if (scene == Scene::Defeat) {
+        rect(0, 0, 1280, 720, Col(40, 0, 0, 190));
+        rect(340, 180, 600, 340, Col(32, 18, 24), Col(220, 70, 80), 4);
+        text("ВЫ ПОГИБЛИ", 640, 210, 54, Col(235, 70, 80), 1);
+        text("Пермасмерть: прогресс забега потерян.", 640, 300, 24, Col::White, 1);
+        text("Достигнут этап " + std::to_string(stage) + " из 5", 640, 340, 22, Col(220, 200, 200), 1);
+        button(btnMenu);
+    }
+}
+
+void Game::render() {
+    if (scene == Scene::Menu) { renderMenu(); win.display(); return; }
+    win.clear(Col(10, 8, 16));
+    renderWorld();
+    renderHUD();
+    renderOverlay();
+    win.display();
+}
+
+int main() {
+    Game g;
+    g.run();
+    return 0;
+}
