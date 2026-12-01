@@ -1,7 +1,7 @@
 // =============================================================================
 //  PIXEL ROGUE — 2D Pixel-Art Roguelike (offline), C++17 + SFML 2.6
 //  Все спрайты генерируются в коде (внешние ассеты не нужны, кроме шрифта).
-//  Управление: WASD — движение, мышь — прицел, ЛКМ, J, F — атака,
+//  Управление: WASD — движение, мышь — прицел, ЛКМ, F, J— атака,
 //              ПРОБЕЛ / ПКМ — навык, E — взаимодействие, Esc — пауза.
 // =============================================================================
 #include <SFML/Graphics.hpp>
@@ -69,6 +69,9 @@ static const ClassDef CLASSES[3] = {
     {"Рыцарь", "Щит и Сокрушение", "5 с неуязвимости, x1.5 скорость атаки", "Средняя", "Золотой Паладин", 120, 5, 75, 12},
     {"Маг", "Огненный всплеск", "8 огненных шаров по кругу, AoE + поджог", "Высокая", "Багровый Чародей", 70, 0, 92, 8},
     {"Разбойник", "Рывок сквозь Бездну", "Дэш к прицелу, неуязвимость, урон", "Очень высокая", "Тень Бездны", 85, 2, 108, 4}};
+
+// Запас брони (тратится и восстанавливается): Рыцарь, Маг, Разбойник
+static const float ARMOR_POOL[3] = {10.f, 15.f, 8.f};
 
 // ------------------------------- оружие ------------------------------------
 struct Weapon {
@@ -603,7 +606,7 @@ void Game::startRun() {
     pl.cls = static_cast<Cls>(selCls);
     pl.maxHp = pl.hp = cd.hp;
     pl.armor = cd.armor;
-    pl.armorMax = pl.armorCur = cd.armor * 10.f;  // «щит» = статы брони x10
+    pl.armorMax = pl.armorCur = ARMOR_POOL[selCls];
     gold = 0; coinsV.clear();
     pl.speed = cd.speed;
     pl.w = startWeapon(pl.cls);
@@ -807,7 +810,7 @@ void Game::updatePlayer(float dt) {
     pl.atkCd -= dt; pl.skillCd = std::max(0.f, pl.skillCd - dt);
     pl.hitInv -= dt; pl.hitFlash -= dt; pl.swingT -= dt;
     pl.armorT -= dt;
-    if (pl.armorT <= 0 && pl.armorCur < pl.armorMax) pl.armorCur = std::min(pl.armorMax, pl.armorCur + 6.f * dt);
+    if (pl.armorT <= 0 && pl.armorCur < pl.armorMax) pl.armorCur = std::min(pl.armorMax, pl.armorCur + 2.f * dt);
     if (pl.skillT > 0) pl.skillT -= dt;
     if (pl.cls == Cls::Mage) pl.mana = std::min(pl.maxMana, pl.mana + 10.f * dt);
 
@@ -1627,7 +1630,7 @@ void Game::renderMenu() {
         const ClassDef& c = CLASSES[i];
         Weapon w = startWeapon(static_cast<Cls>(i));
         text(c.name, x + 180, 300, 30, Col::White, 1);
-        text("HP: " + std::to_string((int)c.hp) + "   Броня: " + std::to_string((int)c.armor) + " (щит " + std::to_string((int)c.armor * 10) + ")", x + 180, 344, 18, Col(230, 200, 200), 1);
+        text("HP: " + std::to_string((int)c.hp) + "   Броня: " + std::to_string((int)ARMOR_POOL[i]), x + 180, 344, 18, Col(230, 200, 200), 1);
         text(std::string("Скорость: ") + c.speedTxt, x + 180, 370, 18, Col(200, 230, 200), 1);
         if (i == 1) text("Мана: 100 (+10/с)", x + 180, 396, 18, Col(130, 170, 255), 1);
         text("Оружие: " + w.name, x + 180, 428, 18, Col(255, 230, 150), 1);
